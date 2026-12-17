@@ -27,6 +27,32 @@ pub struct Report {
     pub summary: String,
 }
 
+/// A task in flight under another process, with what exists of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adoption {
+    pub task: TaskSpec,
+    pub phase: crate::adopt::AdoptPhase,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Handle of the live worker session, if any.
+    #[serde(default)]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
+    #[serde(default)]
+    pub review_workspace: Option<String>,
+    #[serde(default)]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub ordinals: std::collections::BTreeMap<String, u32>,
+    /// The open question, for `waiting_answer`.
+    #[serde(default)]
+    pub question: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case", rename_all_fields = "snake_case")]
 pub enum Verdict {
@@ -60,6 +86,8 @@ pub enum Resolution {
 pub enum Event {
     // Coordinator / human commands.
     AddTasks { tasks: Vec<TaskSpec> },
+    /// Take over tasks already in flight elsewhere (see `adopt.rs`).
+    Adopt { tasks: Vec<Adoption> },
     Cancel { task: String },
     Answer { task: String, text: String },
     Approve { task: String },
@@ -96,6 +124,7 @@ impl Event {
         matches!(
             self,
             Event::AddTasks { .. }
+                | Event::Adopt { .. }
                 | Event::Cancel { .. }
                 | Event::Answer { .. }
                 | Event::Approve { .. }

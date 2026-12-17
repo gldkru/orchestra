@@ -349,6 +349,11 @@ fn try_enqueue(s: &mut State, cfg: &Config, ix: TaskIx) {
     s.task_mut(ix).enqueued_head = Some(head);
     s.emit(effect, Pending::Enqueue { task: ix });
     s.set_phase(ix, Phase::Enqueued);
+    if cfg.engine.stop_worker_on_enqueue
+        && let Some(w) = s.task_mut(ix).worker.take()
+    {
+        stop_session(s, w);
+    }
 }
 
 /// Clock-driven checks: stalled sessions, silent merge queue, cooldowns.

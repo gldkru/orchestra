@@ -4,6 +4,7 @@
 //!
 //! No I/O, no clock, no randomness, no tool names. See `docs/rfc/0002`.
 
+mod adopt;
 mod config;
 mod event;
 mod flow;
@@ -16,6 +17,7 @@ pub mod invariants;
 pub mod sim;
 pub mod view;
 
+pub use adopt::AdoptPhase;
 pub use config::*;
 pub use event::*;
 pub use model::*;

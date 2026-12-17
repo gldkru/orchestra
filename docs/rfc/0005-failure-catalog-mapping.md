@@ -73,7 +73,7 @@ where the failure is now excluded:
 |---|---|---|---|
 | W-F01 | Parked worker mistaken for failure | Idle state is first class; idle exits are not failures | Engine |
 | W-F02 | Contradictory completion protocol | One completion: `report done` = "work product at head H"; everything after is the engine's | Engine |
-| W-F03 | worker_done killed background lands | Workers never land; stop happens only on approve/park with checkpoint | Engine |
+| W-F03 | worker_done killed background lands | Workers never land; the worker stops only once its branch is enqueued, or when parked (with checkpoint) | Engine |
 | W-F04 | Exited/lost/never started | `exited`, stall watchdog, `effect_failed` on start; bounded restarts with `escalate_to`; geometric-law test | Engine |
 | W-F05 | Restart inherited a dirty worktree | Every stop of a live task requests a checkpoint; `done --dirty` is refused | Engine + Adapter |
 | W-F06 | Uncommitted edits across pauses | Same | Engine + Adapter |

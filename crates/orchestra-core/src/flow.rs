@@ -235,24 +235,21 @@ fn on_done(s: &mut State, cfg: &Config, ix: TaskIx, session: SessionId, r: &Repo
 fn after_done(s: &mut State, cfg: &Config, ix: TaskIx, mechanical: bool) {
     let t = s.task_mut(ix);
     if mechanical && t.review_passed {
-        approved(s, cfg, ix);
+        approved(s, ix);
     } else if cfg.review.profile(t.spec.tier).is_some() {
         t.review_passed = false;
         t.review_attempt = 0;
         s.set_phase(ix, Phase::ReviewQueued);
     } else {
         t.review_passed = true;
-        approved(s, cfg, ix);
+        approved(s, ix);
     }
 }
 
-fn approved(s: &mut State, cfg: &Config, ix: TaskIx) {
+/// The worker stays until the branch is enqueued: a stale base or lane
+/// ordinal at enqueue is rework for that same (idle) session.
+fn approved(s: &mut State, ix: TaskIx) {
     s.set_phase(ix, Phase::Approved);
-    if cfg.engine.stop_worker_on_approve
-        && let Some(w) = s.task_mut(ix).worker.take()
-    {
-        stop_session(s, w);
-    }
 }
 
 fn on_verdict(s: &mut State, cfg: &Config, ix: TaskIx, v: &Verdict) {
@@ -263,7 +260,7 @@ fn on_verdict(s: &mut State, cfg: &Config, ix: TaskIx, v: &Verdict) {
     match v {
         Verdict::Pass => {
             s.task_mut(ix).review_passed = true;
-            approved(s, cfg, ix);
+            approved(s, ix);
         }
         Verdict::Return { findings } => {
             let t = s.task_mut(ix);
@@ -479,7 +476,7 @@ pub(crate) fn accept(s: &mut State, cfg: &Config, ix: TaskIx, kind: DecisionKind
         (DecisionKind::Escalation, Some(Phase::InReview)) => {
             s.task_mut(ix).review_passed = true;
             s.task_mut(ix).escalated_from = None;
-            approved(s, cfg, ix);
+            approved(s, ix);
         }
         _ => return Err(format!("nothing to accept for {kind:?} from {from:?}")),
     }

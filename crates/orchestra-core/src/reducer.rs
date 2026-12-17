@@ -35,6 +35,7 @@ fn apply_inner(s: &mut State, cfg: &Config, now: Ts, ev: &Event) -> Result<Outco
     let mut notes = Vec::new();
     match ev {
         Event::AddTasks { tasks } => add_tasks(s, cfg, tasks)?,
+        Event::Adopt { tasks } => crate::adopt::adopt(s, cfg, tasks)?,
         Event::Cancel { task } => {
             let ix = live_task(s, task)?;
             flow::cancel(s, ix, "cancelled by coordinator");
@@ -74,7 +75,7 @@ fn live_task(s: &State, key: &str) -> Result<TaskIx, String> {
     Ok(ix)
 }
 
-fn add_tasks(s: &mut State, cfg: &Config, specs: &[TaskSpec]) -> Result<(), String> {
+pub(crate) fn add_tasks(s: &mut State, cfg: &Config, specs: &[TaskSpec]) -> Result<(), String> {
     let base = s.tasks.len() as TaskIx;
     let mut batch: HashMap<&str, TaskIx> = HashMap::new();
     for (i, spec) in specs.iter().enumerate() {
@@ -251,7 +252,9 @@ pub(crate) fn stop_session(s: &mut State, id: SessionId) {
         && let Some(handle) = sess.ext
     {
         let t = s.task(sess.task);
-        let checkpoint = sess.role == Role::Worker && !t.phase.is_terminal();
+        // Reported and validated work is committed: no checkpoint needed.
+        let committed = matches!(t.phase, Phase::Approved | Phase::AwaitingHuman | Phase::Enqueued);
+        let checkpoint = sess.role == Role::Worker && !t.phase.is_terminal() && !committed;
         let task = t.spec.key.clone();
         s.emit(crate::Effect::StopSession { session: id, handle, task, checkpoint }, Pending::Stop { session: id });
     }

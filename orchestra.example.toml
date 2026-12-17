@@ -16,7 +16,7 @@ max_report_fixes = 2          # refused done reports (dirty tree, wrong head...)
 budget_overrun_pct = 150      # diff > budget_lines * 1.5 -> decision
 park_idle_after_secs = 1200   # idle sessions older than this may be stopped
 queue_silent_secs = 7200
-stop_worker_on_approve = true
+stop_worker_on_enqueue = true
 evidence_tiers = ["M", "L"]
 
 # Capacity domains. Idle sessions hold RAM (max_sessions); only active ones

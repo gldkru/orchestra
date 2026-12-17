@@ -129,7 +129,10 @@ when:
   so exactly one task renumbers at a time: M tasks in a lane cost M−1
   renumbers, never O(M²).
 
-`Enqueue` carries the head, recorded as `enqueued_head`. `landed` must name
+`Enqueue` carries the head, recorded as `enqueued_head`. With
+`stop_worker_on_enqueue` the worker session stops at this point, not at
+approval: a stale base or ordinal discovered at enqueue is rework for the
+same idle session, never a restart. `landed` must name
 that head; `rejected` for another head is stale. A rejection dequeues
 enqueued stacked children (they would land on a base that is not going in),
 then sends `rebase` (conflict) or `rejected` (checks, other) as mechanical
@@ -161,3 +164,19 @@ task.
 
 A task whose dependency is cancelled can only be cancelled: retry and
 accept are refused, because the task could never start or land.
+
+## 9. Adoption
+
+`adopt` takes over tasks already in flight under another process (a
+hand-run coordinator). Each record is a `TaskSpec` plus the phase reached
+(`running`, `waiting_answer`, `review`, `approved`, `enqueued`) and what
+exists of it: workspace, live worker/reviewer handles, head, base,
+ordinals, the open question. The batch is validated as a whole on a copy
+of the state (shape, dependencies landed for started tasks, stacked parent
+enqueued for an enqueued child, claim overlaps, lane occupancy) and either
+replaces the state or is refused with nothing changed. Adopted sessions
+count toward pool limits; admission simply waits while a pool is over its
+limit. From then on the engine treats adopted tasks like any other: an
+approved child of an enqueued parent with a stale base gets a `rebase` for
+its idle worker, and so on. Enqueued tasks keep hand-assigned ordinals and
+therefore may not be in an ordinal lane.

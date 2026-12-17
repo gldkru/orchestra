@@ -47,8 +47,8 @@ pub struct EngineConfig {
     pub park_idle_after_secs: u64,
     /// Merge-queue silence that raises a decision.
     pub queue_silent_secs: u64,
-    /// Stop the worker session once its task is approved.
-    pub stop_worker_on_approve: bool,
+    /// Stop the worker session once its branch is in the merge queue.
+    pub stop_worker_on_enqueue: bool,
     /// Tiers that must attach evidence (scenario runs, screenshots).
     pub evidence_tiers: Vec<Tier>,
 }
@@ -68,7 +68,7 @@ impl Default for EngineConfig {
             budget_overrun_pct: 150,
             park_idle_after_secs: 1200,
             queue_silent_secs: 7200,
-            stop_worker_on_approve: true,
+            stop_worker_on_enqueue: true,
             evidence_tiers: vec![Tier::M, Tier::L],
         }
     }

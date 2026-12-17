@@ -198,6 +198,63 @@ fn a_cancelled_dependency_leaves_only_cancel() {
     assert_eq!(h.phase("b"), Phase::Cancelled);
 }
 
+fn adoption(spec: TaskSpec, phase: AdoptPhase) -> Adoption {
+    Adoption {
+        task: spec,
+        phase,
+        workspace: Some("/ws".into()),
+        worker: None,
+        reviewer: None,
+        review_workspace: None,
+        head: Some("h1".into()),
+        base: None,
+        ordinals: Default::default(),
+        question: None,
+    }
+}
+
+/// Tasks in flight under the old process enter at their phase and follow
+/// the engine from there: an enqueued parent lands, its approved stacked
+/// child is enqueued after a rebase onto the landed head, the idle worker
+/// of the child takes the rebase.
+#[test]
+fn adopted_tasks_continue_from_their_phase() {
+    let mut h = H::new(config(2, 2, 1, &[]));
+    let parent = adoption(task("p", Tier::S), AdoptPhase::Enqueued);
+    let mut c = task("c", Tier::S);
+    c.stacked_on = Some("p".into());
+    let mut child = adoption(c, AdoptPhase::Approved);
+    child.worker = Some("disp-c".into());
+    child.base = Some("old".into());
+    let mut r = adoption(task("r", Tier::S), AdoptPhase::Running);
+    r.worker = Some("disp-r".into());
+    let out = h.send(Event::Adopt { tasks: vec![parent, child, r] }).unwrap();
+    assert!(out.iter().any(|e| matches!(e, Effect::SendMessage { message: Message::Rebase { .. }, handle, .. } if handle == "disp-c")), "{out:?}");
+    assert_eq!((h.phase("p"), h.phase("c"), h.phase("r")), (Phase::Enqueued, Phase::Running, Phase::Running));
+    h.send(Event::Landed { branch: "task/p".into(), head: "h1".into(), main: None }).unwrap();
+    h.done("c", |r| r.base = Some("h1".into()));
+    assert_eq!(h.phase("c"), Phase::Enqueued);
+}
+
+#[test]
+fn adoption_is_refused_whole_when_any_task_is_inconsistent() {
+    let mut h = H::new(config(4, 4, 1, &[Tier::M]));
+    let mut a = task("a", Tier::S);
+    a.claims = vec!["crates/x".into()];
+    let mut b = task("b", Tier::S);
+    b.claims = vec!["crates/x/y".into()];
+    let err = h.send(Event::Adopt { tasks: vec![adoption(a.clone(), AdoptPhase::Approved), adoption(b, AdoptPhase::Approved)] }).unwrap_err();
+    assert!(err.contains("claims overlap"), "{err}");
+    let mut running = adoption(task("r", Tier::S), AdoptPhase::Running);
+    running.worker = None;
+    assert!(h.send(Event::Adopt { tasks: vec![running] }).unwrap_err().contains("worker"));
+    let mut q = adoption(task("q", Tier::S), AdoptPhase::WaitingAnswer);
+    q.question = Some("which table?".into());
+    h.send(Event::Adopt { tasks: vec![q] }).unwrap();
+    assert!(h.s.decisions.iter().any(|d| d.open && d.kind == DecisionKind::Question));
+    assert_eq!(h.s.tasks.len(), 1, "refused batches left nothing behind");
+}
+
 #[test]
 fn verdict_for_another_head_is_stale() {
     let mut h = H::new(config(1, 4, 1, &[Tier::M]));

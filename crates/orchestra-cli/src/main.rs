@@ -28,6 +28,9 @@ struct Cli {
 enum Cmd {
     /// Add tasks from a TOML file with `[[tasks]]` entries.
     Add { file: PathBuf },
+    /// Take over in-flight tasks from a TOML file with `[[adopt]]` entries
+    /// (`phase`, `task = {...}`, workspace, worker, reviewer, head...).
+    Adopt { file: PathBuf },
     /// Tasks, sessions, open decisions.
     Status,
     /// Markdown board (to stdout, or `--out`).
@@ -219,6 +222,15 @@ fn main() -> Result<()> {
             }
             let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
             Event::AddTasks { tasks: toml::from_str::<File>(&text)?.tasks }
+        }
+        Cmd::Adopt { file } => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct File {
+                adopt: Vec<Adoption>,
+            }
+            let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+            Event::Adopt { tasks: toml::from_str::<File>(&text)?.adopt }
         }
         Cmd::Answer { task, text } => Event::Answer { task, text: text.join(" ") },
         Cmd::Approve { task } => Event::Approve { task },
