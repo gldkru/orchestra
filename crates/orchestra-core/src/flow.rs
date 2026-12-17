@@ -471,10 +471,24 @@ fn fresh_budget(t: &mut Task) {
 
 /// The coordinator turns an escalation into findings for the worker (e.g.
 /// a review block that is in fact fixable): rework, then review again.
-pub(crate) fn send_back(s: &mut State, ix: TaskIx, findings: &str) {
+/// With a profile on another pool the task moves hosts: the branch is
+/// worked on in a new workspace there, and the old one is reported as a
+/// leak to remove once its host is reachable.
+pub(crate) fn send_back(s: &mut State, cfg: &Config, ix: TaskIx, findings: &str, profile: Option<&str>) {
+    let pool = |p: &str| cfg.profile(p).map(|x| x.pool.clone());
     let t = s.task_mut(ix);
     t.escalated_from = None;
     fresh_budget(t);
+    let mut left = None;
+    if let Some(p) = profile {
+        if pool(p) != pool(&t.profile) {
+            left = t.workspace.take().map(|w| (w, pool(&t.profile).unwrap_or_default()));
+        }
+        t.profile = p.to_string();
+    }
+    if let Some((w, from)) = left {
+        s.decide(Some(ix), DecisionKind::Leak, format!("workspace {w} left on pool {from}: remove it when its host is reachable"));
+    }
     rework(s, ix, Message::Return { findings: findings.to_string() }, false);
     s.close_decisions(ix, &[DecisionKind::Escalation, DecisionKind::BudgetExceeded]);
 }

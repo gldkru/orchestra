@@ -210,10 +210,33 @@ fn a_review_block_can_be_sent_back_as_findings() {
     h.send(Event::Verdict { session: reviewer, head: None, verdict: Verdict::Block { reason: "undo loses tags".into() } }).unwrap();
     assert_eq!(h.phase("a"), Phase::Escalated);
     let d = h.s.decisions.iter().find(|d| d.open).unwrap().id;
-    let out = h.send(Event::Resolve { decision: d, resolution: Resolution::Return { findings: "undo loses tags".into() } }).unwrap();
+    let out = h.send(Event::Resolve { decision: d, resolution: Resolution::Return { findings: "undo loses tags".into(), profile: None } }).unwrap();
     assert!(out.iter().any(|e| matches!(e, Effect::StartSession { message: Some(Message::Return { findings }), .. } if findings == "undo loses tags")), "{out:?}");
     h.done("a", |_| {});
     assert_eq!(h.phase("a"), Phase::InReview, "fixed work is reviewed again");
+}
+
+/// Found live: a host went down with escalated tasks on it. Returning the
+/// findings on a profile of another pool reworks the branch in a new
+/// workspace there and reports the stranded one, while the dead pool is
+/// held.
+#[test]
+fn a_return_on_another_pool_moves_the_task_to_a_new_workspace() {
+    let mut cfg = config(1, 4, 1, &[Tier::M]);
+    cfg.pools.push(PoolConfig { name: "spare".into(), max_sessions: 1, max_active: 1, capabilities: vec![] });
+    cfg.profiles.push(ProfileConfig { name: "s".into(), pool: "spare".into(), provider: "a".into(), escalate_to: None });
+    let mut h = H::new(cfg);
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    h.done("a", |_| {});
+    let reviewer = h.s.task(0).reviewer.unwrap();
+    h.send(Event::Verdict { session: reviewer, head: None, verdict: Verdict::Block { reason: "fix it".into() } }).unwrap();
+    h.send(Event::Hold { name: "down".into(), pool: Some("work".into()), enqueue: false, reason: "host down".into() }).unwrap();
+    let d = h.s.decisions.iter().find(|d| d.open).unwrap().id;
+    let out = h.send(Event::Resolve { decision: d, resolution: Resolution::Return { findings: "fix it".into(), profile: Some("s".into()) } }).unwrap();
+    assert!(out.iter().any(|e| matches!(e, Effect::CreateWorkspace { role: Role::Worker, .. })), "a new workspace on the other pool: {out:?}");
+    assert!(h.s.decisions.iter().any(|d| d.open && d.kind == DecisionKind::Leak), "the stranded workspace is reported");
+    h.done("a", |_| {});
+    assert_eq!(h.phase("a"), Phase::InReview);
 }
 
 fn adoption(spec: TaskSpec, phase: AdoptPhase) -> Adoption {

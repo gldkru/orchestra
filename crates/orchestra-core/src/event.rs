@@ -76,8 +76,9 @@ pub enum Resolution {
     Retry { profile: Option<String> },
     /// Proceed past the gate that escalated (budget, review block).
     Accept,
-    /// Send findings back to the worker: rework, then review again.
-    Return { findings: String },
+    /// Send findings back to the worker: rework, then review again;
+    /// optionally on another profile (and so possibly another pool).
+    Return { findings: String, profile: Option<String> },
     Cancel,
     /// Acknowledge an informational decision.
     Dismiss,

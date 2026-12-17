@@ -42,7 +42,7 @@ enum Cmd {
     Answer { task: String, text: Vec<String> },
     /// Pass a task's human gate.
     Approve { task: String },
-    /// Resolve a decision: retry [--profile P] | accept | return --findings F | cancel | dismiss.
+    /// Resolve a decision: retry [--profile P] | accept | return --findings F [--profile P] | cancel | dismiss.
     Resolve {
         decision: DecisionId,
         action: String,
@@ -241,7 +241,7 @@ fn main() -> Result<()> {
             resolution: match action.as_str() {
                 "retry" => Resolution::Retry { profile },
                 "accept" => Resolution::Accept,
-                "return" => Resolution::Return { findings: findings.context("return needs --findings")? },
+                "return" => Resolution::Return { findings: findings.context("return needs --findings")?, profile },
                 "cancel" => Resolution::Cancel,
                 "dismiss" => Resolution::Dismiss,
                 other => bail!("unknown action {other}: retry | accept | return | cancel | dismiss"),

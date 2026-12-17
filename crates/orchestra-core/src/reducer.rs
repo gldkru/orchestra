@@ -237,7 +237,17 @@ fn resolve(s: &mut State, cfg: &Config, id: DecisionId, r: &Resolution) -> Resul
             flow::requeue(s, ix);
         }
         (Resolution::Accept, Some(ix)) => flow::accept(s, cfg, ix, kind)?,
-        (Resolution::Return { findings }, Some(ix)) if s.task(ix).workspace.is_some() => flow::send_back(s, ix, findings),
+        (Resolution::Return { findings, profile }, Some(ix)) => {
+            if let Some(p) = profile.as_deref() {
+                if cfg.profile(p).is_none() {
+                    return Err(format!("unknown profile {p}"));
+                }
+                if !cfg.capable(p, &s.task(ix).spec.requires) {
+                    return Err(format!("profile {p}: its pool lacks {:?}", s.task(ix).spec.requires));
+                }
+            }
+            flow::send_back(s, cfg, ix, findings, profile.as_deref());
+        }
         _ => return Err(format!("resolution {r:?} does not apply to {kind:?}")),
     }
     if let Some(d) = s.decision_mut(id) {
