@@ -198,6 +198,24 @@ fn a_cancelled_dependency_leaves_only_cancel() {
     assert_eq!(h.phase("b"), Phase::Cancelled);
 }
 
+/// Found live: reviewers' fixable findings arrived as `block`. The
+/// coordinator turns the escalation into a return; the worker gets the
+/// findings in its workspace and the task is reviewed again.
+#[test]
+fn a_review_block_can_be_sent_back_as_findings() {
+    let mut h = H::new(config(1, 4, 1, &[Tier::M]));
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    h.done("a", |_| {});
+    let reviewer = h.s.task(0).reviewer.unwrap();
+    h.send(Event::Verdict { session: reviewer, head: None, verdict: Verdict::Block { reason: "undo loses tags".into() } }).unwrap();
+    assert_eq!(h.phase("a"), Phase::Escalated);
+    let d = h.s.decisions.iter().find(|d| d.open).unwrap().id;
+    let out = h.send(Event::Resolve { decision: d, resolution: Resolution::Return { findings: "undo loses tags".into() } }).unwrap();
+    assert!(out.iter().any(|e| matches!(e, Effect::StartSession { message: Some(Message::Return { findings }), .. } if findings == "undo loses tags")), "{out:?}");
+    h.done("a", |_| {});
+    assert_eq!(h.phase("a"), Phase::InReview, "fixed work is reviewed again");
+}
+
 fn adoption(spec: TaskSpec, phase: AdoptPhase) -> Adoption {
     Adoption {
         task: spec,

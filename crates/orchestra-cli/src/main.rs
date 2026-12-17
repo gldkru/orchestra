@@ -42,12 +42,14 @@ enum Cmd {
     Answer { task: String, text: Vec<String> },
     /// Pass a task's human gate.
     Approve { task: String },
-    /// Resolve a decision: retry [--profile P] | accept | cancel | dismiss.
+    /// Resolve a decision: retry [--profile P] | accept | return --findings F | cancel | dismiss.
     Resolve {
         decision: DecisionId,
         action: String,
         #[arg(long)]
         profile: Option<String>,
+        #[arg(long)]
+        findings: Option<String>,
     },
     Cancel { task: String },
     /// Stop admission in a pool (or all) and optionally merge-queue admission.
@@ -234,14 +236,15 @@ fn main() -> Result<()> {
         }
         Cmd::Answer { task, text } => Event::Answer { task, text: text.join(" ") },
         Cmd::Approve { task } => Event::Approve { task },
-        Cmd::Resolve { decision, action, profile } => Event::Resolve {
+        Cmd::Resolve { decision, action, profile, findings } => Event::Resolve {
             decision,
             resolution: match action.as_str() {
                 "retry" => Resolution::Retry { profile },
                 "accept" => Resolution::Accept,
+                "return" => Resolution::Return { findings: findings.context("return needs --findings")? },
                 "cancel" => Resolution::Cancel,
                 "dismiss" => Resolution::Dismiss,
-                other => bail!("unknown action {other}: retry | accept | cancel | dismiss"),
+                other => bail!("unknown action {other}: retry | accept | return | cancel | dismiss"),
             },
         },
         Cmd::Cancel { task } => Event::Cancel { task },

@@ -53,6 +53,7 @@ pub struct StatusView<'a> {
     pub sessions: Vec<SessionView<'a>>,
     pub decisions: Vec<DecisionView<'a>>,
     pub lane_next: &'a std::collections::BTreeMap<String, u32>,
+    pub holds: Vec<&'a Hold>,
     pub pending_effects: usize,
 }
 
@@ -81,6 +82,7 @@ pub fn status(s: &State) -> StatusView<'_> {
             .map(|d| DecisionView { id: d.id, task: d.task.map(|t| s.task(t).spec.key.as_str()), kind: d.kind, text: &d.text, created: d.created })
             .collect(),
         lane_next: &s.lane_next,
+        holds: s.holds.values().collect(),
         pending_effects: s.pending.len(),
     }
 }
@@ -129,6 +131,10 @@ pub fn markdown(s: &State) -> String {
     let mut out = String::new();
     let open: Vec<&Decision> = s.decisions.iter().filter(|d| d.open).collect();
     let _ = writeln!(out, "# Orchestra board (t={})\n", s.now);
+    for h in s.holds.values() {
+        let scope = h.pool.as_deref().unwrap_or("all pools");
+        let _ = writeln!(out, "**Hold `{}`** ({scope}{}): {}\n", h.name, if h.enqueue { ", merge queue" } else { "" }, h.reason);
+    }
     if !open.is_empty() {
         let _ = writeln!(out, "## Decisions\n");
         for d in open {

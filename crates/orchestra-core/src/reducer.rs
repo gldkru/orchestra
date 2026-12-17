@@ -213,7 +213,7 @@ fn resolve(s: &mut State, cfg: &Config, id: DecisionId, r: &Resolution) -> Resul
     let escalated = task.filter(|ix| s.task(*ix).phase == Phase::Escalated);
     // Neither a retry nor an accept can revive a cancelled dependency: the
     // task would wait forever. Only cancelling it is left.
-    if let Some(ix) = escalated.filter(|_| matches!(r, Resolution::Retry { .. } | Resolution::Accept)) {
+    if let Some(ix) = escalated.filter(|_| matches!(r, Resolution::Retry { .. } | Resolution::Accept | Resolution::Return { .. })) {
         let t = s.task(ix);
         if let Some(d) = t.after.iter().chain(&t.stacked_on).find(|d| s.task(**d).phase == Phase::Cancelled) {
             return Err(format!("dependency {} is cancelled; cancel this task instead", s.task(*d).spec.key));
@@ -237,6 +237,7 @@ fn resolve(s: &mut State, cfg: &Config, id: DecisionId, r: &Resolution) -> Resul
             flow::requeue(s, ix);
         }
         (Resolution::Accept, Some(ix)) => flow::accept(s, cfg, ix, kind)?,
+        (Resolution::Return { findings }, Some(ix)) if s.task(ix).workspace.is_some() => flow::send_back(s, ix, findings),
         _ => return Err(format!("resolution {r:?} does not apply to {kind:?}")),
     }
     if let Some(d) = s.decision_mut(id) {

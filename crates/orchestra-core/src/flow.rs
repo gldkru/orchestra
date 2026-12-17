@@ -441,13 +441,7 @@ pub(crate) fn retry(s: &mut State, ix: TaskIx, profile: Option<String>, kind: De
         t.profile = p;
     }
     let from = t.escalated_from.take().unwrap_or(Phase::Queued);
-    // A retry is the coordinator granting a fresh effort budget: I6 bounds
-    // effort between two decisions, never in total.
-    t.attempt = 0;
-    t.report_fixes = 0;
-    t.returns = 0;
-    t.rejections = 0;
-    t.review_attempt = 0;
+    fresh_budget(t);
     match from {
         Phase::InReview | Phase::ReviewQueued => s.set_phase(ix, Phase::ReviewQueued),
         Phase::Enqueued => s.set_phase(ix, Phase::Approved),
@@ -462,6 +456,26 @@ pub(crate) fn retry(s: &mut State, ix: TaskIx, profile: Option<String>, kind: De
             s.set_phase(ix, Phase::Queued);
         }
     }
+    s.close_decisions(ix, &[DecisionKind::Escalation, DecisionKind::BudgetExceeded]);
+}
+
+/// A decision grants a fresh effort budget: I6 bounds effort between two
+/// decisions, never in total.
+fn fresh_budget(t: &mut Task) {
+    t.attempt = 0;
+    t.report_fixes = 0;
+    t.returns = 0;
+    t.rejections = 0;
+    t.review_attempt = 0;
+}
+
+/// The coordinator turns an escalation into findings for the worker (e.g.
+/// a review block that is in fact fixable): rework, then review again.
+pub(crate) fn send_back(s: &mut State, ix: TaskIx, findings: &str) {
+    let t = s.task_mut(ix);
+    t.escalated_from = None;
+    fresh_budget(t);
+    rework(s, ix, Message::Return { findings: findings.to_string() }, false);
     s.close_decisions(ix, &[DecisionKind::Escalation, DecisionKind::BudgetExceeded]);
 }
 
