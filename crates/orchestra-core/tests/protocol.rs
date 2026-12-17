@@ -1,0 +1,260 @@
+//! Single-step protocol behavior: validation, stale and duplicate signals,
+//! gates, holds and claims, driven event by event.
+
+use orchestra_core::sim::presets::{config, task};
+use orchestra_core::*;
+
+struct H {
+    s: State,
+    cfg: Config,
+    t: Ts,
+    log: Vec<Effect>,
+}
+
+impl H {
+    fn new(cfg: Config) -> Self {
+        cfg.validate().unwrap();
+        H { s: State::new(&cfg), cfg, t: 0, log: vec![] }
+    }
+
+    /// Step, then acknowledge workspace and session effects so tasks run.
+    fn send(&mut self, ev: Event) -> Result<Vec<Effect>, String> {
+        self.t += 1;
+        let out = step(&mut self.s, &self.cfg, self.t, &ev)?;
+        let mut produced = vec![];
+        let mut queue: Vec<Outgoing> = out.effects;
+        while let Some(o) = (!queue.is_empty()).then(|| queue.remove(0)) {
+            produced.push(o.effect.clone());
+            self.log.push(o.effect.clone());
+            if matches!(o.effect, Effect::CreateWorkspace { .. } | Effect::StartSession { .. }) {
+                let ack = Event::EffectOk { effect: o.id, handle: Some(format!("h{}", o.id)) };
+                queue.extend(step(&mut self.s, &self.cfg, self.t, &ack).unwrap().effects);
+            }
+        }
+        invariants::check(&self.s, &self.cfg).unwrap();
+        Ok(produced)
+    }
+
+    fn phase(&self, key: &str) -> Phase {
+        self.s.task(self.s.task_ix(key).unwrap()).phase
+    }
+
+    fn worker(&self, key: &str) -> SessionId {
+        self.s.task(self.s.task_ix(key).unwrap()).worker.unwrap()
+    }
+
+    fn done(&mut self, key: &str, f: impl FnOnce(&mut Report)) -> Vec<Effect> {
+        let ix = self.s.task_ix(key).unwrap();
+        let mut r = Report { branch: self.s.task(ix).branch.clone(), head: format!("{key}-h{}", self.t), evidence: vec!["e".into()], ..Default::default() };
+        f(&mut r);
+        self.send(Event::Done { session: self.worker(key), report: r }).unwrap()
+    }
+}
+
+fn add(h: &mut H, tasks: Vec<TaskSpec>) -> Result<Vec<Effect>, String> {
+    h.send(Event::AddTasks { tasks })
+}
+
+#[test]
+fn add_tasks_validates_before_mutating() {
+    let mut h = H::new(config(2, 2, 1, &[]));
+    let mut a = task("a", Tier::S);
+    a.after = vec!["b".into()];
+    let mut b = task("b", Tier::S);
+    b.after = vec!["a".into()];
+    assert!(add(&mut h, vec![a, b]).unwrap_err().contains("cycle"));
+    let mut c = task("c", Tier::S);
+    c.after = vec!["nope".into()];
+    assert!(add(&mut h, vec![c]).is_err());
+    let mut d = task("d", Tier::S);
+    d.lanes = vec!["unknown".into()];
+    assert!(add(&mut h, vec![d]).is_err());
+    let mut e = task("e", Tier::S);
+    e.requires = vec!["display".into()];
+    assert!(add(&mut h, vec![e]).unwrap_err().contains("display"));
+    assert!(add(&mut h, vec![task("x", Tier::S), task("x", Tier::S)]).is_err());
+    assert!(h.s.tasks.is_empty(), "a refused batch leaves no trace");
+}
+
+#[test]
+fn stale_done_from_a_replaced_session_is_ignored() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    let old = h.worker("a");
+    h.send(Event::Exited { session: old, reason: "crash".into() }).unwrap();
+    let new = h.worker("a");
+    assert_ne!(old, new);
+    let r = Report { branch: "task/a".into(), head: "x".into(), ..Default::default() };
+    let out = step(&mut h.s, &h.cfg, 10, &Event::Done { session: old, report: r }).unwrap();
+    assert!(out.notes[0].contains("stale"));
+    assert_eq!(h.phase("a"), Phase::Running);
+}
+
+#[test]
+fn incomplete_reports_are_returned_then_escalated() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    for _ in 0..h.cfg.engine.max_report_fixes {
+        let out = h.done("a", |r| r.dirty = true);
+        assert!(out.iter().any(|e| matches!(e, Effect::SendMessage { message: Message::FixReport { .. }, .. })));
+        assert_eq!(h.phase("a"), Phase::Running);
+    }
+    h.done("a", |r| r.branch = "elsewhere".into());
+    assert_eq!(h.phase("a"), Phase::Escalated);
+}
+
+#[test]
+fn budget_overrun_escalates_and_accept_continues_to_review() {
+    let mut h = H::new(config(1, 1, 1, &[Tier::M]));
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    h.done("a", |r| r.diff_lines = 601); // 400 * 150% = 600
+    assert_eq!(h.phase("a"), Phase::Escalated);
+    let d = h.s.decisions.iter().find(|d| d.open && d.kind == DecisionKind::BudgetExceeded).unwrap().id;
+    h.send(Event::Resolve { decision: d, resolution: Resolution::Accept }).unwrap();
+    assert_eq!(h.phase("a"), Phase::InReview);
+}
+
+#[test]
+fn human_gate_blocks_the_merge_queue_until_approved() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    let mut a = task("a", Tier::S);
+    a.human_gate = true;
+    add(&mut h, vec![a]).unwrap();
+    h.done("a", |_| {});
+    assert_eq!(h.phase("a"), Phase::AwaitingHuman);
+    let out = h.send(Event::Approve { task: "a".into() }).unwrap();
+    assert!(out.iter().any(|e| matches!(e, Effect::Enqueue { .. })));
+    assert_eq!(h.phase("a"), Phase::Enqueued);
+}
+
+#[test]
+fn holds_stop_admission_and_enqueue() {
+    let mut h = H::new(config(2, 2, 1, &[]));
+    h.send(Event::Hold { name: "maint".into(), pool: Some("work".into()), enqueue: true, reason: "disk".into() }).unwrap();
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    assert_eq!(h.phase("a"), Phase::Queued);
+    h.send(Event::Release { name: "maint".into() }).unwrap();
+    assert_eq!(h.phase("a"), Phase::Running);
+    h.send(Event::Hold { name: "q".into(), pool: None, enqueue: true, reason: "main red".into() }).unwrap();
+    h.done("a", |_| {});
+    assert_eq!(h.phase("a"), Phase::Approved);
+    h.send(Event::Release { name: "q".into() }).unwrap();
+    assert_eq!(h.phase("a"), Phase::Enqueued);
+}
+
+#[test]
+fn overlapping_claims_serialize_unless_stacked() {
+    let mut h = H::new(config(3, 3, 1, &[]));
+    let mut a = task("a", Tier::S);
+    a.claims = vec!["crates/server".into()];
+    let mut b = task("b", Tier::S);
+    b.claims = vec!["crates/server/src/search".into()];
+    let mut c = task("c", Tier::S);
+    c.claims = vec!["crates/server-tools".into()];
+    add(&mut h, vec![a, b, c]).unwrap();
+    assert_eq!((h.phase("a"), h.phase("b"), h.phase("c")), (Phase::Running, Phase::Queued, Phase::Running));
+    let mut d = task("d", Tier::S);
+    d.claims = vec!["crates/server".into()];
+    d.stacked_on = Some("a".into());
+    add(&mut h, vec![d]).unwrap();
+    assert_eq!(h.phase("d"), Phase::Queued, "stacked child waits for the parent's head");
+    h.done("a", |_| {});
+    assert_eq!(h.phase("d"), Phase::Running, "child shares the parent's claims");
+}
+
+#[test]
+fn stacked_child_is_rebased_when_the_parent_moves() {
+    let mut h = H::new(config(2, 2, 1, &[]));
+    let mut b = task("b", Tier::S);
+    b.stacked_on = Some("a".into());
+    add(&mut h, vec![task("a", Tier::S), b]).unwrap();
+    h.done("a", |r| r.head = "a1".into());
+    h.done("b", |r| r.base = Some("a0".into()));
+    assert_eq!(h.phase("b"), Phase::Running);
+    assert!(matches!(h.log.last(), Some(Effect::SendMessage { message: Message::Rebase { .. }, .. }) | Some(Effect::StartSession { message: Some(Message::Rebase { .. }), .. })));
+    h.done("b", |r| r.base = Some("a1".into()));
+    assert_eq!(h.phase("b"), Phase::Enqueued);
+}
+
+/// Found by `orchestra sim -n 1000`: a stacked child retried after its
+/// parent was cancelled waited for the parent's merge forever.
+#[test]
+fn a_cancelled_dependency_leaves_only_cancel() {
+    let mut h = H::new(config(2, 2, 1, &[]));
+    let mut b = task("b", Tier::S);
+    b.stacked_on = Some("a".into());
+    add(&mut h, vec![task("a", Tier::S), b]).unwrap();
+    h.done("a", |_| {});
+    h.send(Event::Cancel { task: "a".into() }).unwrap();
+    assert_eq!(h.phase("b"), Phase::Escalated);
+    let d = h.s.decisions.iter().find(|d| d.open).unwrap().id;
+    for r in [Resolution::Retry { profile: None }, Resolution::Accept] {
+        assert!(h.send(Event::Resolve { decision: d, resolution: r }).unwrap_err().contains("cancel this task"));
+    }
+    let mut c = task("c", Tier::S);
+    c.after = vec!["a".into()];
+    assert!(add(&mut h, vec![c]).unwrap_err().contains("cancelled"));
+    h.send(Event::Resolve { decision: d, resolution: Resolution::Cancel }).unwrap();
+    assert_eq!(h.phase("b"), Phase::Cancelled);
+}
+
+#[test]
+fn verdict_for_another_head_is_stale() {
+    let mut h = H::new(config(1, 4, 1, &[Tier::M]));
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    h.done("a", |r| r.head = "h2".into());
+    let reviewer = h.s.task(0).reviewer.unwrap();
+    let out = step(&mut h.s, &h.cfg, 99, &Event::Verdict { session: reviewer, head: Some("h1".into()), verdict: Verdict::Pass }).unwrap();
+    assert!(out.notes[0].contains("stale"));
+    assert_eq!(h.phase("a"), Phase::InReview);
+    h.send(Event::Verdict { session: reviewer, head: Some("h2".into()), verdict: Verdict::Pass }).unwrap();
+    assert_eq!(h.phase("a"), Phase::Enqueued);
+}
+
+#[test]
+fn idle_session_exit_is_not_a_lost_attempt() {
+    let mut h = H::new(config(1, 4, 1, &[Tier::M]));
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    h.done("a", |_| {});
+    let w = h.worker("a");
+    h.send(Event::Exited { session: w, reason: "finished".into() }).unwrap();
+    assert_eq!(h.s.task(0).attempt, 0);
+    assert_eq!(h.phase("a"), Phase::InReview);
+}
+
+#[test]
+fn landing_releases_everything() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    h.done("a", |r| r.head = "z".into());
+    let out = h.send(Event::Landed { branch: "task/a".into(), head: "z".into(), main: None }).unwrap();
+    assert!(out.iter().any(|e| matches!(e, Effect::RemoveWorkspace { .. })));
+    assert!(h.s.sessions.is_empty());
+    let dup = step(&mut h.s, &h.cfg, 50, &Event::Landed { branch: "task/a".into(), head: "z".into(), main: None }).unwrap();
+    assert!(dup.effects.is_empty() && !dup.notes.is_empty(), "duplicate landing is a no-op");
+}
+
+#[test]
+fn claims_overlap_on_path_boundaries() {
+    for (a, b, overlap) in [
+        ("crates/a", "crates/a", true),
+        ("crates/a", "crates/a/src", true),
+        ("crates/a/", "crates/a/src", true),
+        ("crates/a", "crates/ab", false),
+        ("docs", "crates/docs", false),
+    ] {
+        assert_eq!(claims_overlap(a, b), overlap, "{a} vs {b}");
+        assert_eq!(claims_overlap(b, a), overlap, "{b} vs {a}");
+    }
+}
+
+#[test]
+fn state_round_trips_through_json() {
+    let mut h = H::new(config(2, 2, 1, &[Tier::M]));
+    add(&mut h, vec![task("a", Tier::M), task("b", Tier::S)]).unwrap();
+    h.done("a", |_| {});
+    let json = serde_json::to_string(&h.s).unwrap();
+    let mut back: State = serde_json::from_str(&json).unwrap();
+    back.rebuild();
+    assert_eq!(back, h.s);
+}

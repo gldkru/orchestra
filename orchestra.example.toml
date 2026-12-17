@@ -1,0 +1,126 @@
+# orchestra.toml: engine policy + runtime + adapters.
+# Engine sections are validated on load; unknown keys are errors.
+# Changing policy is safe while tasks are in flight: the log since the last
+# snapshot replays under the old policy, then the new one applies.
+
+[engine]
+priorities = ["p0", "fast", "p1", "p2", "p3"]
+base_ref = "main"
+branch_prefix = "task/"
+stall_secs = 1800             # silence -> nudge; silence again -> lost
+max_attempts = 3              # worker starts before escalation
+max_returns = 2               # review returns before escalation
+max_rejections = 3            # merge-queue rejections before escalation
+max_review_attempts = 2
+max_report_fixes = 2          # refused done reports (dirty tree, wrong head...)
+budget_overrun_pct = 150      # diff > budget_lines * 1.5 -> decision
+park_idle_after_secs = 1200   # idle sessions older than this may be stopped
+queue_silent_secs = 7200
+stop_worker_on_approve = true
+evidence_tiers = ["M", "L"]
+
+# Capacity domains. Idle sessions hold RAM (max_sessions); only active ones
+# burn CPU and tokens (max_active).
+[[pools]]
+name = "worker-host"
+max_sessions = 10
+max_active = 6
+capabilities = ["rust", "postgres", "docker"]
+
+[[pools]]
+name = "laptop"
+max_sessions = 2
+max_active = 1
+capabilities = ["gui"]
+
+[[profiles]]
+name = "builder"
+pool = "worker-host"
+provider = "model-a"
+escalate_to = "builder-strong"
+
+[[profiles]]
+name = "builder-strong"
+pool = "worker-host"
+provider = "model-b"
+
+[[profiles]]
+name = "designer"
+pool = "laptop"
+provider = "model-b"
+
+[[profiles]]
+name = "reviewer"
+pool = "worker-host"
+provider = "model-b"
+
+[[providers]]
+name = "model-a"
+max_active = 6
+
+[[providers]]
+name = "model-b"
+max_active = 3
+
+[routing]
+default = "builder"
+rules = [{ kind = "ui", profile = "designer" }, { tier = "L", profile = "builder-strong" }]
+
+[review]
+M = "reviewer"
+L = "reviewer"
+
+# Serialized resources. Ordinal lanes hand out numbers in landing order.
+[[lanes]]
+name = "migration"
+next = 42
+
+[[lanes]]
+name = "adr"
+next = 17
+
+# Shared rules are referenced by path, never pasted into briefs.
+[brief]
+include = ["AGENTS.md", "docs/rules/COMMON.md"]
+review_include = ["docs/rules/REVIEW.md"]
+
+[runtime]
+db = "orchestra.db"
+board = "BOARD.md"
+tick_secs = 30
+max_parallel = 8
+max_attempts = 5
+backoff_secs = 10
+
+# One adapter per op. Ops without an entry stay `manual` in the outbox for
+# `orchestra effects` / `orchestra ack` (a person or an LLM performs them).
+[handles.create_workspace]
+cmd = ["adapters/orca/orchestra-orca.sh"]
+timeout_secs = 600
+env = { ORCA_REPO = "id:REPLACE-ME", ORCA_ENVIRONMENT = "Worker" }
+
+[handles.remove_workspace]
+cmd = ["adapters/orca/orchestra-orca.sh"]
+env = { ORCA_ENVIRONMENT = "Worker" }
+
+[handles.start_session]
+cmd = ["adapters/orca/orchestra-orca.sh"]
+env = { ORCA_ENVIRONMENT = "Worker", ORCA_AGENT = "omp" }
+
+[handles.send_message]
+cmd = ["adapters/orca/orchestra-orca.sh"]
+env = { ORCA_ENVIRONMENT = "Worker" }
+
+[handles.stop_session]
+cmd = ["adapters/orca/orchestra-orca.sh"]
+env = { ORCA_ENVIRONMENT = "Worker" }
+
+[handles.enqueue]
+cmd = ["adapters/pullforge/orchestra-pf.sh"]
+env = { PF_SSH = "orca-ci", PF_CONFIG = "/home/orca/.config/pullforge/pullforge.toml" }
+
+[handles.dequeue]
+cmd = ["adapters/pullforge/orchestra-pf.sh"]
+env = { PF_SSH = "orca-ci", PF_CONFIG = "/home/orca/.config/pullforge/pullforge.toml" }
+
+# notify: left manual on purpose; `orchestra status` and the board show it.

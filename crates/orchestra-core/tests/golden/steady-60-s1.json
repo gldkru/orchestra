@@ -1,0 +1,33 @@
+{
+  "tasks": 60,
+  "landed": 60,
+  "cancelled": 0,
+  "makespan": 69340,
+  "lead_mean": 37153,
+  "lead_p50": 36987,
+  "lead_p95": 66608,
+  "lead_max": 69340,
+  "events": 2014,
+  "effects": 579,
+  "worker_starts": 60,
+  "review_starts": 40,
+  "restarts": 0,
+  "nudges": 119,
+  "returns": 0,
+  "rejections": 0,
+  "renumbers": 0,
+  "decisions": {},
+  "peak_active": {
+    "review": 2,
+    "work": 4
+  },
+  "peak_sessions": {
+    "review": 2,
+    "work": 7
+  },
+  "active_secs": 299881,
+  "idle_secs": 36431,
+  "lane_ordinals": {},
+  "notes": 119,
+  "trace": "04eec62104e0123b"
+}
