@@ -93,7 +93,7 @@ before creating one). The engine tolerates duplicates on its side: a second
 | Permanent | any other exit; last 5 stderr lines become the error |
 | Isolation | own process group; on timeout the whole group is killed (no orphans) |
 
-The same contract as Git hooks, Terraform providers and Pull Forge
+The same contract as Git hooks, Terraform providers and Locktender
 plugins: any language, crash-isolated.
 
 ## 4. Ingress from agents and queues
@@ -110,7 +110,8 @@ orchestra report heartbeat | exited
 ```
 
 The merge queue reports through `orchestra queue landed|rejected|flake` or
-raw JSONL into `orchestra event` (the Pull Forge plugin does the latter).
+raw JSONL into `orchestra event` (the Locktender adapter does the latter,
+§5.1).
 
 The coordinator works through `add`, `answer`, `approve`, `resolve`,
 `cancel`, `hold`, `release`, reads `status` / `board`, and never needs to
@@ -122,8 +123,31 @@ change.
 | Path | Ops | Notes |
 |---|---|---|
 | `adapters/orca/orchestra-orca.sh` | create/remove_workspace, start_session, send_message, stop_session, notify | Orca worktrees and agent terminals; renders structured messages to text; checkpoint = ask the agent to commit WIP, grace period, close. |
-| `adapters/pullforge/orchestra-pf.sh` | enqueue, dequeue | `pf enqueue/dequeue` locally or over ssh; ssh failure = transient. |
-| `adapters/pullforge/pf-plugin.sh` | (ingress) | pf `batch.landed`, `pr.conflict`, `pr.ci_failed`, `flaky.main_flake` → orchestra events; heads read from the branch ref. |
+| `adapters/locktender/orchestra-locktender.sh` | enqueue, dequeue | `locktender enqueue/dequeue` locally or over ssh; ssh failure = transient. |
+| same, `sync` / `watch [secs]` | (ingress) | Ticket state → `landed`, `rejected` (§5.1). |
+| same, `plugin` | (ingress) | Locktender `flaky.main_flake` → `main_flake`; other events are ignored. |
 
 Anything else (tmux + git worktree, a GitHub merge queue, Slack for
 `notify`) is another script with the same contract.
+
+### 5.1 Locktender results are reconciled, not pushed
+
+Locktender delivers a plugin event once; a failed delivery is gone. Its
+`pr.conflict` also fires for open branches that were never ejected. So
+results are read from `locktender status --json` (`branch_tickets`), and a
+failed pass is repaired by the next one.
+
+A ticket carries no enqueued head: `head_sha` is empty on a rejection and is
+the new `main` on a landing. A ticket also keeps its last verdict until the
+branch is enqueued again. `sync` therefore reads in this order:
+
+1. `orchestra status`: the task is `Enqueued` at head H;
+2. `orchestra effects`: no `enqueue` of the task is unsettled, so H has
+   reached the queue;
+3. `locktender status`: the ticket is about H, or about a later enqueue, in
+   which case the engine drops a rejection naming H as stale.
+
+Limits: Locktender tests the branch tip, so a branch pushed to after
+approval lands with the extra commits. `status` lists the 30 most recently
+updated tickets, so a result can be missed if more than 30 newer ones arrive
+between two passes; `queue_silent` then opens a decision.

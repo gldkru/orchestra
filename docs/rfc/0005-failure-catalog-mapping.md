@@ -9,7 +9,7 @@ where the failure is now excluded:
 - **Engine**: excluded by construction in `orchestra-core`, with the
   invariant or test that checks it (RFC 0003).
 - **Adapter**: an adapter responsibility with a stated contract (RFC 0004).
-- **Queue**: belongs to the merge queue (Pull Forge already handles it or
+- **Queue**: belongs to the merge queue (Locktender already handles it or
   has its own backlog); orchestra only feeds it correct inputs.
 - **Policy**: a configuration knob; orchestra makes it explicit and
   simulable.
