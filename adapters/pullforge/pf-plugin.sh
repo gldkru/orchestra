@@ -7,7 +7,7 @@
 #   cmd = ["/path/to/adapters/pullforge/pf-plugin.sh"]
 #   events = ["batch.landed", "pr.conflict", "pr.ci_failed", "flaky.main_flake"]
 #   env = { ORCHESTRA_SSH = "mac-or-coordinator-host", ORCHESTRA_CONFIG = "/path/orchestra.toml",
-#           ORCHESTRA_GIT = "ssh orca-worker git -C /home/orca/projects/notion-clone" }
+#           ORCHESTRA_GIT = "git -C /home/kirill/projects/specforge" }
 #
 # pf events name branches, not heads. The head is read from the branch ref
 # at event time; the engine binds it to the enqueued head and only notes a
