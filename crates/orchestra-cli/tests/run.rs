@@ -286,18 +286,22 @@ cat "$FAKE/$1-$2.json"
 }
 
 #[test]
-fn a_lost_launch_reply_is_retried_as_the_same_launch() {
+fn a_repeated_launch_is_the_same_launch() {
     let (p, orca) = (Project::new(""), Orca::new());
     let effect = json!({"id": 7, "op": "start_session", "session": 3, "task": "a", "role": "Worker", "profile": "w", "pool": "work",
-        "workspace": "/ws", "branch": "task/a", "brief": [], "message": null});
+        "workspace": "/ws", "branch": "task/a", "brief": ["notes.md"], "message": null});
     std::fs::write(orca.path("agent-launch.json"), "connection reset").unwrap();
     assert_eq!(orca.effect(&p, effect.clone()).status.code(), Some(75));
     orca.says("agent-launch", json!({"ok": true, "result": {"outcome": {"handle": "term_1"}}}));
+    // What the prompt is built from may change in between.
+    std::fs::write(p.dir().join("notes.md"), "").unwrap();
+    assert_eq!(text(&ok(orca.effect(&p, effect.clone()))).trim(), "term_1");
+    // `orchestra run` died before it recorded the handle.
     assert_eq!(text(&ok(orca.effect(&p, effect))).trim(), "term_1");
     let calls = std::fs::read_to_string(orca.path("calls")).unwrap();
-    let ids: Vec<&str> = calls.split("--retry-launch ").skip(1).map(|c| c.split_whitespace().next().unwrap()).collect();
-    assert_eq!(ids.len(), 2);
-    assert_eq!(ids[0], ids[1]);
+    let launches: Vec<&str> = calls.split("agent launch ").skip(1).collect();
+    assert_eq!(launches.len(), 3);
+    assert!(launches.iter().all(|l| *l == launches[0]), "same id, same prompt: {launches:?}");
 }
 
 #[test]

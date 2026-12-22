@@ -147,17 +147,20 @@ start_session)
   args=(--agent "${!agent:-${ORCA_AGENT:-omp}}")
   [[ -z "${!model:-}" ]] || args+=(--model "${!model}")
   [[ -z "${!effort:-}" ]] || args+=(--effort "${!effort}")
-  # Orca runs one launch per operation id: a retry after a lost reply gets the
-  # same terminal, never a second agent. So the id is on disk before the call.
-  id_file=$(dirname "$ORCHESTRA_CONFIG")/launches/$ORCHESTRA_EFFECT_ID
-  if [[ ! -s "$id_file" ]]; then
-    mkdir -p "$(dirname "$id_file")"
-    printf '%s000-%s' "$(date +%s)" "$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')" >"$id_file.new"
-    mv "$id_file.new" "$id_file"
+  # Orca runs one launch per operation id and prompt: a retry gets the same
+  # terminal, never a second agent. So both are on disk before the call, and
+  # stay after it: the caller may die before it records the handle.
+  launch=$(dirname "$ORCHESTRA_CONFIG")/launches/$ORCHESTRA_EFFECT_ID
+  if [[ ! -d "$launch" ]]; then
+    mkdir -p "$(dirname "$launch")"
+    find "$(dirname "$launch")" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} +
+    new=$(mktemp -d "$launch.XXXXXX")
+    printf '%s000-%s' "$(date +%s)" "$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')" >"$new/id"
+    prompt >"$new/prompt"
+    mv "$new" "$launch"
   fi
-  orca agent launch "${args[@]}" --surface terminal --worktree "path:$(field .workspace)" --prompt "$(prompt)" --retry-launch "$(<"$id_file")" >"$id_file.out"
-  jq -er .outcome.handle "$id_file.out"
-  rm -f "$id_file" "$id_file.out"
+  result=$(orca agent launch "${args[@]}" --surface terminal --worktree "path:$(field .workspace)" --prompt "$(<"$launch/prompt")" --retry-launch "$(<"$launch/id")")
+  jq -er .outcome.handle <<<"$result"
   ;;
 send_message)
   orca terminal send --terminal "$(field .handle)" --text "$(jq -c .message <<<"$effect" | render "$(field .session)")" --enter >/dev/null

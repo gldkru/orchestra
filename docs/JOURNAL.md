@@ -24,3 +24,4 @@
 - 2026-12-22: no daemon: `.orchestra/` per project, `run` returns for decisions; git checks and hand-over (`[repo]`); Orca adapter rewritten against the real CLI (idempotent launch, own review checkout, liveness); adapters in the binary.
 - 2026-12-22: help text for `cancel` and `release`; backlog renumbered 1-7; protocol test count 18.
 - 2026-12-22: README rewritten for users; repository on GitHub (private).
+- 2026-12-22: Orca launches keep their operation id and prompt after success, so a crash before the handle is recorded cannot start a second agent; CI.
