@@ -82,7 +82,7 @@ review.
 
 ## 5. Admission
 
-`admit` runs once per batch of same-instant events (the daemon drains its
+`admit` runs once per batch of same-instant events (`run` drains its
 inbox, then admits), in this order:
 
 1. **Reviews first**: they unblock finished work and are short.

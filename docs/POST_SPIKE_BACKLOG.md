@@ -3,23 +3,16 @@
 Ordered by expected value. Each item names the failure classes (RFC 0005)
 it addresses.
 
-1. **Remote ingress.** Agents on another host report via `ORCHESTRA_BIN`
-   (e.g. `ssh host orchestra ...`). A small authenticated HTTP or socket
-   ingress would remove the ssh hop and give per-session tokens, so a
-   session can only report for itself.
-2. **Live Orca trial.** Run the Orca and Locktender adapters against a real
-   backlog in shadow mode (manual `notify`, real everything else). The
-   JSON shapes of `orca worktree create`, `orca agent launch` and
-   `orca worktree list` are parsed defensively; pin them once observed.
-3. **Empty/absorbed branch detection** (C-F26): adapter reports
-   `diff_lines = 0` against base; engine refuses done with `fix_report`.
-4. **Spec revisions** (C-F16): `revise <task>` command that returns running
+1. **Workers on another machine.** State and reports are local to the
+   project; a remote worker would need `ORCHESTRA_BIN="ssh host orchestra"`
+   and an adapter that creates workspaces there.
+2. **Spec revisions** (C-F16): `revise <task>` command that returns running
    work with a structured `revised` message instead of cancel + re-add.
-5. **Concurrent writers with different policies**: for up to two rounds
-   after an edit the daemon still runs the old policy while a CLI call may
-   record the new one. Make the daemon the only process allowed to switch
+3. **Concurrent writers with different policies**: for up to two rounds
+   after an edit `run` still uses the old policy while a CLI call may
+   record the new one. Make `run` the only process allowed to switch
    policy; CLI calls refuse when their fingerprint differs.
-6. **Simulator speed at scale**: `chaos -n 1000` runs at ~12k events/s
+4. **Simulator speed at scale**: `chaos -n 1000` runs at ~12k events/s
    versus 65k at n = 100; admission scans every queued task per batch.
    Index ready tasks by blocking reason (dependency, claim, pool) to make
    admission O(changed).

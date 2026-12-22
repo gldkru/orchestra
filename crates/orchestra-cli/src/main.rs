@@ -1,23 +1,27 @@
 //! `orchestra`: every command is either an engine event (submitted to the
-//! store), a read-only view, the daemon, or the simulator.
+//! store), a read-only view, the `run` loop, or the simulator.
 
+mod project;
+mod run;
 mod sim;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use orchestra_core::*;
-use orchestra_runtime::driver::{self, Outcome};
-use orchestra_runtime::{FileConfig, Store, executor, now};
+use orchestra_runtime::config::discover;
+use orchestra_runtime::{FileConfig, Store, now};
 use std::collections::BTreeMap;
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "orchestra", version, about = "Supervise parallel coding agents: deterministic engine, pluggable adapters")]
 struct Cli {
     /// Engine policy, runtime and adapter configuration.
-    #[arg(long, short, global = true, env = "ORCHESTRA_CONFIG", default_value = "orchestra.toml")]
-    config: PathBuf,
+    /// Default: `.orchestra/orchestra.toml` of the project around the current
+    /// directory, also from its git worktrees.
+    #[arg(long, short, global = true, env = "ORCHESTRA_CONFIG")]
+    config: Option<PathBuf>,
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
@@ -27,6 +31,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Create `.orchestra/` in the current project: config, state and briefs,
+    /// ignored by git.
+    Init,
     /// Add tasks from a TOML file with `[[tasks]]` entries.
     Add { file: PathBuf },
     /// Take over in-flight tasks from a TOML file with `[[adopt]]` entries
@@ -97,12 +104,16 @@ enum Cmd {
     },
     /// Advance the clock: watchdogs, parking, cooldowns.
     Tick,
-    /// Daemon: ticks, outbox execution and `[[polls]]`; follows edits of the
-    /// config. `--once` runs one round.
+    /// Work until the caller is needed: run effects and `[[polls]]`, watch
+    /// sessions. Returns when a new decision or manual effect is waiting, or
+    /// when all tasks are settled. Start it in the background and act when it
+    /// returns. `--once` runs one round.
     Run {
         #[arg(long)]
         once: bool,
     },
+    /// Run an adapter that ships with orchestra (`orca`, `locktender`).
+    Adapter { name: String, args: Vec<String> },
     /// Deterministic simulation (see `orchestra sim --help`).
     Sim(sim::SimArgs),
 }
@@ -173,10 +184,20 @@ fn main() -> Result<()> {
     if let Cmd::Sim(args) = &cli.cmd {
         return sim::run(args, cli.json);
     }
-    let fc = FileConfig::load(&cli.config)?;
+    if let Cmd::Init = cli.cmd {
+        return project::init(&std::env::current_dir()?);
+    }
+    if let Cmd::Adapter { name, args } = &cli.cmd {
+        return project::adapter(name, args);
+    }
+    let config = match cli.config {
+        Some(path) => path,
+        None => discover(&std::env::current_dir()?).context("no .orchestra/orchestra.toml here; run `orchestra init` in the project")?,
+    };
+    let fc = FileConfig::load(&config)?;
     let mut store = open_store(&fc)?;
     let event = match cli.cmd {
-        Cmd::Sim(_) => unreachable!("handled above"),
+        Cmd::Sim(_) | Cmd::Init | Cmd::Adapter { .. } => unreachable!("handled above"),
         Cmd::Status => return print_status(&store, cli.json),
         Cmd::Board { out } => {
             let md = view::markdown(store.state());
@@ -204,7 +225,7 @@ fn main() -> Result<()> {
             let r = store.settle(now(), effect, status, fail.as_deref(), Some(ev))?;
             return finish(&fc, &store, r.map(|s| vec![(s.results, s.effects)]).unwrap_or_default(), cli.json);
         }
-        Cmd::Run { once } => return run_daemon(&cli.config, fc, store, once, cli.json),
+        Cmd::Run { once } => return run::run(fc, store, once, cli.json),
         Cmd::Event => {
             let events: Vec<Event> = std::io::stdin()
                 .lock()
@@ -249,7 +270,10 @@ fn main() -> Result<()> {
         Cmd::Cancel { task } => Event::Cancel { task },
         Cmd::Hold { name, pool, enqueue, reason } => Event::Hold { name, pool, enqueue, reason },
         Cmd::Release { name } => Event::Release { name },
-        Cmd::Report { what, session } => report_event(what, session.context("--session or ORCHESTRA_SESSION is required")?)?,
+        Cmd::Report { what, session } => {
+            let ev = report_event(what, session.context("--session or ORCHESTRA_SESSION is required")?)?;
+            check_report(&fc, store.state(), ev)?
+        }
         Cmd::Queue { what } => match what {
             QueueSignal::Landed { branch, head, main } => Event::Landed { branch, head, main },
             QueueSignal::Rejected { branch, head, conflict, checks, other } => {
@@ -353,83 +377,23 @@ fn print_status(store: &Store, json: bool) -> Result<()> {
 }
 
 fn open_store(fc: &FileConfig) -> Result<Store> {
-    let store = Store::open(&fc.resolve(&fc.runtime.db), fc.engine.clone(), fc.runtime.snapshot_every)?;
+    let db = fc.resolve(&fc.runtime.db);
+    if let Some(dir) = db.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let store = Store::open(&db, fc.engine.clone(), fc.runtime.snapshot_every)?;
     if let Some((old, new)) = &store.policy_change {
         eprintln!("policy changed: {old} -> {new}; in-flight tasks follow the new policy");
     }
     Ok(store)
 }
 
-fn run_daemon(config: &Path, mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Result<()> {
-    let config = std::path::absolute(config)?;
-    let mut next_tick = 0;
-    let mut next_poll = vec![0; fc.polls.len()];
-    let mut edited = None;
-    loop {
-        if let Some(new) = reload(&config, &fc, &mut edited) {
-            store = open_store(&new)?;
-            next_tick = 0;
-            next_poll = vec![0; new.polls.len()];
-            fc = new;
-        }
-        let t = now();
-        if t >= next_tick {
-            let s = store.submit(t, &[Event::Tick])?;
-            finish(&fc, &store, vec![(s.results, s.effects)], json)?;
-            next_tick = t + fc.runtime.tick_secs;
-        }
-        let d = executor::drain(&mut store, &fc, now())?;
-        if d.done + d.failed + d.retried > 0 {
-            eprintln!("drained: {d:?}");
-            write_board(&fc, &store)?;
-        }
-        for (poll, next) in fc.polls.iter().zip(&mut next_poll) {
-            if now() < *next {
-                continue;
-            }
-            if let Outcome::Transient(e) | Outcome::Permanent(e) = driver::run_poll(poll, &config, &fc.dir) {
-                eprintln!("poll {}: {e}", poll.cmd[0]);
-            }
-            *next = now() + poll.every_secs;
-        }
-        if once {
-            return Ok(());
-        }
-        if d.done + d.failed + d.retried == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(fc.runtime.poll_millis));
-        }
-    }
-}
-
-/// The config after an edit, so the daemon and one-shot commands follow the
-/// same policy. An edit counts once two rounds read the same text (`edited`,
-/// with whether it was tried: the file may be half written). A broken file is reported once and the
-/// running config stays.
-fn reload(path: &Path, fc: &FileConfig, edited: &mut Option<(String, bool)>) -> Option<FileConfig> {
-    let text = std::fs::read_to_string(path).ok()?;
-    if text == fc.text {
-        *edited = None;
-        return None;
-    }
-    match edited {
-        Some((seen, tried)) if *seen == text => {
-            if std::mem::replace(tried, true) {
-                return None;
-            }
-        }
-        _ => {
-            *edited = Some((text, false));
-            return None;
-        }
-    }
-    match FileConfig::parse(&text, fc.dir.clone()) {
-        Ok(new) => {
-            *edited = None;
-            Some(new)
-        }
-        Err(e) => {
-            eprintln!("{}: {e:#}; keeping the running config", path.display());
-            None
-        }
-    }
+/// What git can tell about a report, before the engine sees it.
+fn check_report(fc: &FileConfig, s: &State, ev: Event) -> Result<Event> {
+    let Some(repo) = fc.git() else { return Ok(ev) };
+    Ok(match ev {
+        Event::Done { session, report } => Event::Done { session, report: repo.check_done(s, &fc.engine.engine.base_ref, session, report)? },
+        Event::Verdict { session, head, verdict } => Event::Verdict { session, head: repo.check_reviewed(head)?, verdict },
+        ev => ev,
+    })
 }

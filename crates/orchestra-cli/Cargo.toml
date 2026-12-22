@@ -1,6 +1,6 @@
 [package]
 name = "orchestra-cli"
-description = "orchestra: supervise parallel coding agents (CLI and daemon)"
+description = "orchestra: supervise parallel coding agents (CLI)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ orchestra-core.workspace = true
 orchestra-runtime.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

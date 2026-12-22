@@ -42,7 +42,7 @@ deterministic engine; the LLM coordinator keeps only judgment calls
                     \                              /
                      v                            v
                  +-------------------------------------+
-                 |  orchestra (CLI + daemon)           |
+                 |  orchestra (CLI + `run`)            |
                  |   store: SQLite WAL event log,      |
                  |          snapshots, effect outbox   |
                  |   core:  step(State, Event) ->      |
@@ -61,7 +61,7 @@ deterministic engine; the LLM coordinator keeps only judgment calls
 |---|---|---|
 | `orchestra-core` | Domain model, config, the reducer (`step = apply + admit`), invariants, views, simulator. No I/O, no clock, no vendor names. Compiles to any target. | serde |
 | `orchestra-runtime` | SQLite store (event log, snapshots, outbox), subprocess driver, outbox executor. | core, rusqlite, libc |
-| `orchestra-cli` | `orchestra` binary: commands, daemon loop, `sim`. | core, runtime, clap |
+| `orchestra-cli` | `orchestra` binary: commands, the `run` loop, bundled adapters, `sim`. | core, runtime, clap |
 
 The reducer is the only place that decides anything. The runtime persists
 and delivers; adapters perform. Swapping Orca for tmux, or Locktender for a

@@ -2,13 +2,14 @@
 //! classifies the result. Same contract as Git hooks or Terraform
 //! providers: any language, crash- and timeout-isolated.
 
-use crate::config::{HandleConfig, PollConfig};
+use crate::config::{FileConfig, HandleConfig, PollConfig};
 use orchestra_core::Outgoing;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// EX_TEMPFAIL from sysexits.h: retry later.
@@ -22,36 +23,43 @@ pub enum Outcome {
 }
 
 /// Run `handle` for `o`.
-pub fn run(handle: &HandleConfig, o: &Outgoing, cwd: &Path) -> Outcome {
+pub fn run(handle: &HandleConfig, o: &Outgoing, fc: &FileConfig) -> Outcome {
     let input = match serde_json::to_vec(o) {
         Ok(v) => v,
         Err(e) => return Outcome::Permanent(format!("encode effect: {e}")),
     };
     let context = [("ORCHESTRA_OP", o.effect.handle_name().to_string()), ("ORCHESTRA_EFFECT_ID", o.id.to_string())];
-    exec(&handle.cmd, &handle.env, context, &input, handle.timeout_secs, cwd)
+    exec(&handle.cmd, &handle.env, &context, &input, handle.timeout_secs, fc)
 }
 
-/// Run one round of `poll`; `config` is the file the daemon runs with.
-pub fn run_poll(poll: &PollConfig, config: &Path, cwd: &Path) -> Outcome {
-    let context = [("ORCHESTRA_CONFIG", config.display().to_string())];
-    exec(&poll.cmd, &poll.env, context, &[], poll.timeout_secs, cwd)
+/// Run one round of `poll`.
+pub fn run_poll(poll: &PollConfig, fc: &FileConfig) -> Outcome {
+    exec(&poll.cmd, &poll.env, &[], &[], poll.timeout_secs, fc)
 }
+
+/// How adapters and agents call back: this binary with this config. Taken at
+/// first use, before an upgrade can replace the file.
+static EXE: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::current_exe().ok());
 
 /// The child gets its own process group, which is killed whole on timeout,
 /// so adapters cannot leave orphans behind.
-fn exec<const N: usize>(
+fn exec(
     argv: &[String],
     env: &BTreeMap<String, String>,
-    context: [(&str, String); N],
+    context: &[(&str, String)],
     input: &[u8],
     timeout_secs: u64,
-    cwd: &Path,
+    fc: &FileConfig,
 ) -> Outcome {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
-        .current_dir(cwd)
+        .current_dir(&fc.dir)
+        .env("ORCHESTRA_CONFIG", &fc.path)
+        .env("ORCHESTRA_BASE_REF", &fc.engine.engine.base_ref)
+        .envs(EXE.as_ref().map(|p| ("ORCHESTRA_BIN", p)))
+        .envs(&fc.env)
         .envs(env)
-        .envs(context)
+        .envs(context.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

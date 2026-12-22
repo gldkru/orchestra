@@ -81,54 +81,59 @@ next = 17
 
 # Shared rules are referenced by path, never pasted into briefs.
 [brief]
-include = ["AGENTS.md", "docs/rules/COMMON.md"]
-review_include = ["docs/rules/REVIEW.md"]
+include = ["AGENTS.md"]
+review_include = ["AGENTS.md"]
 
+# [runtime]: state and board live next to this file by default.
 [runtime]
-db = "orchestra.db"
-board = "BOARD.md"
 tick_secs = 30
 max_parallel = 8
 max_attempts = 5
 backoff_secs = 10
 
-# One adapter per op. Ops without an entry stay `manual` in the outbox for
-# `orchestra effects` / `orchestra ack` (a person or an LLM performs them).
+# Reports are checked against this project's git: the commit exists, it is the
+# branch tip, nothing is uncommitted, the branch adds something.
+[repo]
+# fetch = "origin"        # branches of other machines
+# publish = "origin"      # where the merge queue reads branches ("." = here)
+
+# Environment of every handle and poll.
+[env]
+ORCA_AGENT = "omp"
+# ORCA_MODEL_builder = "provider/model"
+# ORCA_EFFORT_builder = "medium"
+# LOCKTENDER_CONFIG = "/home/me/.config/locktender/locktender.toml"
+# LOCKTENDER_REPO = "owner/name"
+
+# One adapter per op: any executable, or one that ships with orchestra. Ops
+# without an entry wait for a person or agent (`orchestra effects`, `ack`).
 [handles.create_workspace]
-cmd = ["adapters/orca/orchestra-orca.sh"]
+cmd = ["orchestra", "adapter", "orca"]
 timeout_secs = 600
-env = { ORCA_REPO = "id:REPLACE-ME", ORCA_ENVIRONMENT = "Worker" }
 
 [handles.remove_workspace]
-cmd = ["adapters/orca/orchestra-orca.sh"]
-env = { ORCA_ENVIRONMENT = "Worker" }
+cmd = ["orchestra", "adapter", "orca"]
 
 [handles.start_session]
-cmd = ["adapters/orca/orchestra-orca.sh"]
-env = { ORCA_ENVIRONMENT = "Worker", ORCA_AGENT = "omp" }
+cmd = ["orchestra", "adapter", "orca"]
 
 [handles.send_message]
-cmd = ["adapters/orca/orchestra-orca.sh"]
-env = { ORCA_ENVIRONMENT = "Worker" }
+cmd = ["orchestra", "adapter", "orca"]
 
 [handles.stop_session]
-cmd = ["adapters/orca/orchestra-orca.sh"]
-env = { ORCA_ENVIRONMENT = "Worker" }
+cmd = ["orchestra", "adapter", "orca"]
 
-# Add LOCKTENDER_REPO = "owner/name" if the host config has several projects.
-[handles.enqueue]
-cmd = ["adapters/locktender/orchestra-locktender.sh"]
-env = { LOCKTENDER_SSH = "queue-host", LOCKTENDER_CONFIG = "/home/me/.config/locktender/app.toml" }
+# [handles.enqueue]
+# cmd = ["orchestra", "adapter", "locktender"]
+#
+# [handles.dequeue]
+# cmd = ["orchestra", "adapter", "locktender"]
 
-[handles.dequeue]
-cmd = ["adapters/locktender/orchestra-locktender.sh"]
-env = { LOCKTENDER_SSH = "queue-host", LOCKTENDER_CONFIG = "/home/me/.config/locktender/app.toml" }
-
-# Commands `orchestra run` repeats. They report through `orchestra event`;
-# ORCHESTRA_CONFIG points to this file. Here: landings and rejections.
+# Commands `orchestra run` repeats; they report through `orchestra event`.
 [[polls]]
-cmd = ["adapters/locktender/orchestra-locktender.sh", "sync"]
-every_secs = 30
-env = { LOCKTENDER_SSH = "queue-host", LOCKTENDER_CONFIG = "/home/me/.config/locktender/app.toml" }
+cmd = ["orchestra", "adapter", "orca", "sync"]
+every_secs = 20
 
-# notify: left manual on purpose; `orchestra status` and the board show it.
+# [[polls]]
+# cmd = ["orchestra", "adapter", "locktender", "sync"]
+# every_secs = 20

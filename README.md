@@ -15,19 +15,29 @@ coordinator's memory.
   fault class; invariants after every step, exact makespans in fault-free
   worlds, optimality versus exhaustive search, fault laws within 4σ.
 
+There is no server and no daemon: an agent runs `orchestra` in the project
+it works on, and everything it needs lives there in `.orchestra/` (config,
+state, board, briefs), ignored by git.
+
 ```
-cp orchestra.example.toml orchestra.toml      # pools, profiles, lanes, adapters
-orchestra add tasks.toml                      # [[tasks]] key, tier, claims, after, lanes...
-orchestra run                                 # daemon: ticks, outbox, polls (deploy/orchestra@.service)
+orchestra init                    # once per project; edit .orchestra/orchestra.toml
+orchestra add tasks.toml          # [[tasks]] key, tier, claims, after, brief...
+orchestra run                     # works until you are needed, then returns
+orchestra answer <task> "..."     # or approve / resolve, as printed; run again
 orchestra status | board | effects
-orchestra resolve 7 retry --profile builder-strong
-orchestra sim --policy orchestra.toml --tasks tasks.toml --seeds 1..50
 ```
 
-Agents report with `orchestra report done|ask|verdict|heartbeat` (session id
-in `ORCHESTRA_SESSION`); the merge queue with `orchestra queue
-landed|rejected|flake` or raw JSONL into `orchestra event`. Without
-adapters every effect waits in `orchestra effects` for `orchestra ack`, so
-a person or an LLM can drive it by hand.
+`orchestra run` starts workers and reviewers, checks reports, hands approved
+commits to the merge queue and watches sessions. It returns when a decision
+is waiting or all tasks are settled, so an agent starts it as a background
+command and is woken by its exit. Reports that arrive in between are kept;
+one `run` per project at a time.
+
+Workers and reviewers report with `orchestra report done|ask|verdict` from
+their own git worktrees; the project is found through git. With `[repo]` a
+report is checked against git before it counts. Adapters for Orca (sessions)
+and Locktender (merge queue) are part of the binary (`orchestra adapter`);
+any other executable works too, and an op without an adapter waits in
+`orchestra effects` for `orchestra ack`.
 
 Design: `docs/rfc/`. Agent instructions: `AGENTS.md`.

@@ -1,6 +1,8 @@
 //! `orchestra.toml`: the engine policy (`orchestra_core::Config`) plus the
-//! runtime sections `[runtime]` and `[handles.<op>]`.
+//! runtime sections `[runtime]`, `[repo]`, `[env]`, `[handles.<op>]` and
+//! `[[polls]]`.
 
+use crate::repo::{Repo, RepoConfig};
 use anyhow::{Context, Result, bail};
 use orchestra_core::Config;
 use serde::Deserialize;
@@ -10,7 +12,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RuntimeConfig {
-    /// SQLite database; relative paths resolve against the config file.
+    /// SQLite database; relative paths resolve against the project.
     pub db: PathBuf,
     pub tick_secs: u64,
     pub poll_millis: u64,
@@ -30,7 +32,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         RuntimeConfig {
-            db: "orchestra.db".into(),
+            db: ".orchestra/state.db".into(),
             tick_secs: 60,
             poll_millis: 250,
             max_parallel: 8,
@@ -38,7 +40,7 @@ impl Default for RuntimeConfig {
             backoff_secs: 15,
             lease_secs: 900,
             snapshot_every: 256,
-            board: None,
+            board: Some(".orchestra/BOARD.md".into()),
         }
     }
 }
@@ -60,9 +62,8 @@ fn default_timeout() -> u64 {
     300
 }
 
-/// A command the daemon repeats, e.g. to read results from a system that
-/// does not push them. It reports through `orchestra event`; the daemon
-/// passes its own config in `ORCHESTRA_CONFIG`.
+/// A command `orchestra run` repeats, e.g. to read results from a system that
+/// does not push them. It reports through `orchestra event`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PollConfig {
@@ -92,20 +93,54 @@ pub struct FileConfig {
     pub runtime: RuntimeConfig,
     pub handles: BTreeMap<String, HandleConfig>,
     pub polls: Vec<PollConfig>,
+    /// Set for every handle and poll; their own `env` wins.
+    pub env: BTreeMap<String, String>,
+    /// Git checks and hand-over; absent = reports are taken as they are.
+    pub repo: Option<RepoConfig>,
+    /// Absolute path of the config itself.
+    pub path: PathBuf,
+    /// The project: working directory of adapters.
     pub dir: PathBuf,
-    /// The TOML this was parsed from: how the daemon notices an edit.
+    /// The TOML this was parsed from: how `run` notices an edit.
     pub text: String,
 }
 
+/// Config, state, board and briefs of one project; never committed.
+pub const STATE_DIR: &str = ".orchestra";
+
+/// The project config for `cwd`: `.orchestra/orchestra.toml` in it or a
+/// parent, else in the main checkout of a linked git worktree, so agents in
+/// their workspaces reach the project they work for.
+pub fn discover(cwd: &Path) -> Option<PathBuf> {
+    let config = |dir: &Path| Some(dir.join(STATE_DIR).join("orchestra.toml")).filter(|p| p.is_file());
+    if let Some(found) = cwd.ancestors().find_map(config) {
+        return Some(found);
+    }
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    config(Path::new(String::from_utf8(out.stdout).ok()?.trim()).parent()?)
+}
+
 impl FileConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        // Absolute: adapters run in it, and `orchestra.toml` alone has an empty parent.
-        let dir = std::path::absolute(path)?.parent().map(Path::to_path_buf).unwrap_or_default();
-        Self::parse(&text, dir).with_context(|| format!("parse {}", path.display()))
+    pub fn git(&self) -> Option<Repo<'_>> {
+        self.repo.as_ref().map(|cfg| Repo { cfg, dir: &self.dir })
     }
 
-    pub fn parse(text: &str, dir: PathBuf) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let path = std::path::absolute(path)?;
+        Self::parse(&text, &path).with_context(|| format!("parse {}", path.display()))
+    }
+
+    /// `path` is absolute. In a project the config lives in `.orchestra/`;
+    /// a config elsewhere works in its own directory.
+    pub fn parse(text: &str, path: &Path) -> Result<Self> {
+        let parent = path.parent().context("config path has no directory")?;
+        let dir = if parent.ends_with(STATE_DIR) { parent.parent().unwrap_or(parent) } else { parent }.to_path_buf();
         let mut table: toml::Table = toml::from_str(text)?;
         let runtime: RuntimeConfig = match table.remove("runtime") {
             Some(v) => v.try_into()?,
@@ -128,9 +163,14 @@ impl FileConfig {
         if polls.iter().any(|p| p.cmd.is_empty()) {
             bail!("polls: empty cmd");
         }
+        let env: BTreeMap<String, String> = match table.remove("env") {
+            Some(v) => v.try_into()?,
+            None => BTreeMap::new(),
+        };
+        let repo: Option<RepoConfig> = table.remove("repo").map(toml::Value::try_into).transpose()?;
         let engine: Config = toml::Value::Table(table).try_into()?;
         engine.validate().map_err(anyhow::Error::msg)?;
-        Ok(FileConfig { engine, runtime, handles, polls, dir, text: text.to_string() })
+        Ok(FileConfig { engine, runtime, handles, polls, env, repo, path: path.to_path_buf(), dir, text: text.to_string() })
     }
 
     pub fn resolve(&self, p: &Path) -> PathBuf {

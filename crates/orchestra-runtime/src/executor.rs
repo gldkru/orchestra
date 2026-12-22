@@ -5,7 +5,7 @@ use crate::config::FileConfig;
 use crate::driver::{self, Outcome};
 use crate::store::{Leased, Store};
 use anyhow::Result;
-use orchestra_core::{Event, Ts};
+use orchestra_core::{Effect, Event, Outgoing, Ts};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
@@ -25,6 +25,11 @@ pub fn drain(store: &mut Store, fc: &FileConfig, now: Ts) -> Result<Drained> {
     // performs them): the zero-integration mode.
     let (runnable, manual): (Vec<Leased>, Vec<Leased>) = leased.into_iter().partition(|l| fc.handles.contains_key(l.outgoing.effect.handle_name()));
     for l in manual {
+        // A notice needs nobody to perform it: `run` returns with decisions.
+        if matches!(l.outgoing.effect, Effect::Notify { .. }) {
+            store.settle(now, l.outgoing.id, "done", None, Some(Event::EffectOk { effect: l.outgoing.id, handle: None }))?;
+            continue;
+        }
         store.mark(l.outgoing.id, "manual")?;
         d.manual += 1;
     }
@@ -46,7 +51,7 @@ pub fn drain(store: &mut Store, fc: &FileConfig, now: Ts) -> Result<Drained> {
                         .flatten()
                         .map(|l| {
                             let h = &fc.handles[l.outgoing.effect.handle_name()];
-                            (l.outgoing.id, l.attempts, driver::run(h, &l.outgoing, &fc.dir))
+                            (l.outgoing.id, l.attempts, prepare(fc, &l.outgoing).unwrap_or_else(|| driver::run(h, &l.outgoing, fc)))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -72,4 +77,18 @@ pub fn drain(store: &mut Store, fc: &FileConfig, now: Ts) -> Result<Drained> {
         }
     }
     Ok(d)
+}
+
+/// Git work an op depends on: branches of other machines before a workspace
+/// is created, the approved commit before the queue looks for it. `Some` is
+/// a failure; it is retried like an adapter's transient one.
+fn prepare(fc: &FileConfig, o: &Outgoing) -> Option<Outcome> {
+    let repo = fc.git()?;
+    match &o.effect {
+        Effect::CreateWorkspace { .. } => repo.fetch(),
+        Effect::Enqueue { branch, head, .. } => repo.publish(branch, head),
+        _ => Ok(()),
+    }
+    .err()
+    .map(|e| Outcome::Transient(format!("{e:#}")))
 }

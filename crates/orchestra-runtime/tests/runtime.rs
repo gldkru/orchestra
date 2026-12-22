@@ -29,7 +29,7 @@ fn handles(all: bool) -> String {
 }
 
 fn open(dir: &Path, extra: &str) -> (FileConfig, Store) {
-    let fc = FileConfig::parse(&format!("{POLICY}\n{extra}"), dir.to_path_buf()).unwrap();
+    let fc = FileConfig::parse(&format!("{POLICY}\n{extra}"), &dir.join("orchestra.toml")).unwrap();
     let store = Store::open(&dir.join("o.db"), fc.engine.clone(), 2).unwrap();
     (fc, store)
 }
@@ -105,12 +105,13 @@ fn driver_classifies_exit_codes_and_kills_on_timeout() {
         timeout_secs,
         env: Default::default(),
     };
-    let cwd = Path::new(".");
-    assert_eq!(driver::run(&h(r#"echo '{"handle":"x"}'"#, 5), &o, cwd), Outcome::Done { handle: Some("x".into()) });
-    assert!(matches!(driver::run(&h("echo busy >&2; exit 75", 5), &o, cwd), Outcome::Transient(e) if e == "busy"));
-    assert!(matches!(driver::run(&h("exit 3", 5), &o, cwd), Outcome::Permanent(_)));
+    let dir = tempfile::tempdir().unwrap();
+    let (fc, _) = open(dir.path(), "");
+    assert_eq!(driver::run(&h(r#"echo '{"handle":"x"}'"#, 5), &o, &fc), Outcome::Done { handle: Some("x".into()) });
+    assert!(matches!(driver::run(&h("echo busy >&2; exit 75", 5), &o, &fc), Outcome::Transient(e) if e == "busy"));
+    assert!(matches!(driver::run(&h("exit 3", 5), &o, &fc), Outcome::Permanent(_)));
     let started = std::time::Instant::now();
     // The grandchild holds stdout open; killing the group must end it too.
-    assert!(matches!(driver::run(&h("sleep 30 & sleep 30", 1), &o, cwd), Outcome::Transient(e) if e.contains("timeout")));
+    assert!(matches!(driver::run(&h("sleep 30 & sleep 30", 1), &o, &fc), Outcome::Transient(e) if e.contains("timeout")));
     assert!(started.elapsed().as_secs() < 5);
 }

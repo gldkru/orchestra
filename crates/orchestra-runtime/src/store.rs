@@ -263,6 +263,11 @@ impl Store {
         Ok(())
     }
 
+    /// Effects the executor will still run by itself.
+    pub fn in_flight(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE status IN ('pending', 'inflight'))", [], |r| r.get(0))?)
+    }
+
     pub fn outbox(&self, all: bool) -> Result<Vec<OutboxRow>> {
         let sql = if all {
             "SELECT id, op, status, attempts, error, json FROM outbox ORDER BY id"

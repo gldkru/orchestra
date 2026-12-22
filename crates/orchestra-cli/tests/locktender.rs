@@ -52,7 +52,7 @@ impl World {
         ok(self.command(env!("CARGO_BIN_EXE_orchestra"), args).output().unwrap())
     }
 
-    /// Enough daemon rounds for every effect chain to finish.
+    /// Enough rounds for every effect chain to finish.
     fn settle(&self) {
         for _ in 0..5 {
             self.orchestra(&["run", "--once"]);

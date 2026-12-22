@@ -5,6 +5,7 @@
 pub mod config;
 pub mod driver;
 pub mod executor;
+pub mod repo;
 pub mod store;
 
 pub use config::FileConfig;

@@ -51,7 +51,7 @@ where the failure is now excluded:
 | C-F30 | Cheap checks after expensive wait | Pre-enqueue checks belong to the worker brief; queue fast-fail | Queue |
 | C-F31 | Main flake ejects innocent branches | `main_flake` signal opens a decision and charges no task | Engine + Queue |
 | C-F32 | Infra failures charged to branches | `rejected{other}` is mechanical rework, bounded; adapter failures are `effect_failed`, never a task attempt | Engine |
-| C-F33 | Queue entries die with client processes | Enqueue is an outbox effect retried by the daemon, not a foreground process | Engine + Adapter |
+| C-F33 | Queue entries die with client processes | Enqueue is an outbox effect retried by `orchestra run`, not a foreground process | Engine + Adapter |
 | C-F34 | Resource refusal loses queue position | Queue concern | Queue |
 | C-F35 | Low batch yield | Queue concern | Queue |
 | C-F36 | Hand merges, divergent mains | Workers never land; `landed` must name the enqueued head | Engine |

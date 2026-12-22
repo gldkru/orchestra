@@ -5,7 +5,7 @@ Status: spike implemented (2026-12-18)
 ## 1. Store
 
 One SQLite file in WAL mode (`[runtime] db`), shared by every `orchestra`
-process (CLI calls from agents, the daemon, the coordinator).
+process (CLI calls from agents, `orchestra run`, the coordinator).
 
 | Table | Content |
 |---|---|
@@ -55,7 +55,7 @@ No workflow versioning is needed because tasks carry data, not code.
 
 ## 2. Outbox execution
 
-The daemon (`orchestra run`) loops: submit a `tick` every `tick_secs`, then
+`orchestra run` loops: submit a `tick` every `tick_secs`, then
 `drain`:
 
 1. **Lease** runnable rows: `pending` and due, or `inflight` with an expired
@@ -81,26 +81,50 @@ or on a natural key (the Orca adapter finds an existing worktree by branch
 before creating one). The engine tolerates duplicates on its side: a second
 `effect_ok` for a settled effect is a note.
 
-### 2.1 Polls and config edits
+### 2.1 `run` ends when somebody is needed
 
-After each drain the daemon runs every due `[[polls]]` command
-(`every_secs`, default 30): for systems that do not push results. A poll
-gets `ORCHESTRA_CONFIG`, reports through `orchestra event`, and is only
-logged when it fails; the next round repeats it. Polls run one at a time and
-hold up the loop, so `timeout_secs` defaults to 60.
+`orchestra run` is a foreground command of the agent in charge, not a
+service. After a round with nothing to do it returns if
 
-The daemon re-reads its config every round and applies an edit once two
-rounds saw the same text; a broken file is logged and the running config
-stays. One-shot commands always read the file, so both follow one policy.
-`deploy/orchestra@.service` runs one daemon per project.
+- a decision or a manual effect is open that no `run` has reported (the
+  newest reported ids are kept in `meta.told`), or
+- nothing can move alone: no active session, no effect under way, nothing in
+  the merge queue, no cooldown.
+
+It prints each open item with the command that settles it. A decision that
+waits for a person does not end the next `run` again. A file lock allows one
+`run` per project; SIGINT and SIGTERM end it after the round in progress.
+
+After each drain it runs every due `[[polls]]` command (`every_secs`,
+default 30): for systems that do not push results. A failed poll is logged
+and repeated. Polls run one at a time and hold up the loop, so
+`timeout_secs` defaults to 60. An edited config applies once two rounds saw
+the same text; a broken one is logged and the running config stays.
+
+### 2.2 Project layout
+
+`.orchestra/` holds `orchestra.toml`, `state.db`, `BOARD.md` and briefs, and
+ignores itself in git. Without `--config` the nearest `.orchestra/` upwards
+counts, else that of the main checkout of the current git worktree: agents
+report from their workspaces without knowing where the project is.
+
+### 2.3 Git checks (`[repo]`)
+
+`report done` is refused in the worker's own shell, before the engine sees
+it, if the workspace has uncommitted files, the head is unknown, is not the
+branch tip, or adds nothing to its base. The full head, base and diff size
+come from git, not from the report. `fetch` names a remote with branches of
+other machines; `publish` is where the merge queue reads branches: the
+approved commit is pushed there before `enqueue`. A queue branch that moved
+past it is left alone, for the queue to refuse.
 
 ## 3. Adapter protocol
 
 | Aspect | Contract |
 |---|---|
-| Invocation | `cmd` from `[handles.<op>]`, cwd = config directory, `env` merged |
+| Invocation | `cmd` from `[handles.<op>]`, cwd = the project, `[env]` and `env` merged |
 | Input | the effect as JSON on stdin: `{"id": N, "op": "...", ...fields}` |
-| Env | `ORCHESTRA_OP`, `ORCHESTRA_EFFECT_ID` |
+| Env | `ORCHESTRA_OP`, `ORCHESTRA_EFFECT_ID`, `ORCHESTRA_CONFIG`, `ORCHESTRA_BIN`, `ORCHESTRA_BASE_REF` |
 | Success | exit 0; stdout `{"handle": "..."}` or a bare first line = handle; empty = none |
 | Transient | exit 75 (`EX_TEMPFAIL`) or timeout; retried with backoff |
 | Permanent | any other exit; last 5 stderr lines become the error |
@@ -135,8 +159,9 @@ change.
 
 | Path | Ops | Notes |
 |---|---|---|
-| `adapters/orca/orchestra-orca.sh` | create/remove_workspace, start_session, send_message, stop_session, notify | Orca worktrees and agent terminals; renders structured messages to text; checkpoint = ask the agent to commit WIP, grace period, close. |
-| `adapters/locktender/orchestra-locktender.sh` | enqueue, dequeue | `locktender enqueue/dequeue` locally or over ssh; ssh failure = transient. |
+| `orchestra adapter orca` | create/remove_workspace, start_session, send_message, stop_session | Worktrees and agent terminals on this machine. A launch carries an operation id stored before the call, so a retry returns the same terminal. Reviewers get their own checkout of the reported commit. A stop with `checkpoint` commits what is left as `wip: checkpoint`. |
+| same, `sync` (a `[[polls]]` entry) | (ingress) | Agent mid-turn → `heartbeat`, terminal gone → `exited`. An agent that ended its turn without a report gets no heartbeat and is nudged. |
+| `orchestra adapter locktender` | enqueue, dequeue | `locktender enqueue/dequeue` locally or over ssh; ssh failure = transient. |
 | same, `sync` (a `[[polls]]` entry) | (ingress) | Ticket state → `landed`, `rejected` (§5.1). |
 | same, `plugin` | (ingress) | Locktender `flaky.main_flake` → `main_flake`; other events are ignored. |
 

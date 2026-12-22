@@ -106,6 +106,12 @@ fn task_view<'a>(s: &'a State, t: &'a Task) -> TaskView<'a> {
     }
 }
 
+/// No session works, nothing is in the merge queue, no cooldown runs out:
+/// with no effect under way either, nothing moves until someone calls.
+pub fn at_rest(s: &State) -> bool {
+    s.cooldown.is_empty() && !s.sessions.values().any(Session::is_active) && s.in_phase(Phase::Enqueued).next().is_none()
+}
+
 /// One phrase naming who must act next. Every non-terminal task has one.
 pub fn waiting_on(s: &State, t: &Task) -> String {
     let unlanded: Vec<&str> = t.after.iter().map(|d| s.task(*d)).filter(|d| d.phase != Phase::Landed).map(|d| d.spec.key.as_str()).collect();
