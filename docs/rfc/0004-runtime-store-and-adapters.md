@@ -12,7 +12,7 @@ process (CLI calls from agents, `orchestra run`, the coordinator).
 | `snapshot(seq, json)` | The current `State` and the last event it covers. |
 | `events(seq, at, admit, json)` | Log of *accepted* events with their timestamp, for audit, compacted from the old end (§1.4); `admit` marks the last event of a batch, after which admission ran. |
 | `outbox(id, op, task, json, status, attempts, next_at, lease_until, error, settled)` | Emitted effects, keyed by effect id; `settled` is the last event before the effect became `done` or `failed`. |
-| `meta(key, value)` | The recorded policy (JSON) and its fingerprint, what `run` has already reported. |
+| `meta(key, value)` | The recorded policy (JSON) and its fingerprint, what `run` has already reported, the format number (§6.1). |
 
 ### 1.1 One transaction per batch
 
@@ -42,7 +42,8 @@ since, with the policy or with a new version of orchestra, and a replay would
 then decide it differently: a landed task could come back as an open one.
 Writing the state with every batch costs one serialization, which is nothing
 at the rate at which agents report. What a new version must keep readable is
-the serialized `State`: added fields need a serde default.
+the serialized `State`: added fields need a serde default. What an old version
+must not write any more is marked by the format number (§6.1).
 
 Up to 0.1 the state was written every 256 events. A database with a log
 ahead of its state is refused, with the way to upgrade it.
@@ -135,7 +136,8 @@ waits for a person does not end the next `run` again. A file lock beside the
 database allows one `run` per project and goes with the process, so a killed
 `run` leaves nothing behind. Taking the lock and testing it both happen
 inside a write transaction (§1.1), so a test never makes a starting `run`
-fail. SIGINT and SIGTERM end `run` after the round in progress.
+fail. SIGINT and SIGTERM end `run` after the round in progress. A replaced
+binary does not end it: `run` goes on as the new version (§6.2).
 
 After each drain it runs every due `[[polls]]` command (`every_secs`,
 default 30): for systems that do not push results. A failed poll is logged
@@ -253,3 +255,79 @@ at the same head. `sync` therefore reads in this order:
 Limit: `status` lists the 30 most recently
 updated tickets, so a result can be missed if more than 30 newer ones arrive
 between two passes; `queue_silent` then opens a decision.
+
+## 6. Upgrades
+
+To upgrade, replace the binary (write the new file beside it, then rename it
+into place). Nothing is stopped for it:
+
+- agents live in their own terminals and call the binary by path, so their
+  next report is written by the new version;
+- an active `run` becomes the new version by itself (§6.2), and whoever waits
+  for it to return does not notice.
+
+This holds from the first version with a format number on. A `run` of 0.2 knows
+nothing of it and would write back a state without the fields it does not know:
+stop it, replace the binary, start `run` again. The agents work on meanwhile.
+
+**Downgrades are refused.** Once a version has written format N, a binary with
+a lower number does not write there (§6.1), and `run` does not become one.
+There is no way back but a copy of the database from before. Versions with the
+same number can replace each other in both directions.
+
+### 6.1 The format number
+
+`FORMAT` in the store counts the changes after which an older binary would lose
+or misread something: in the serialized `State`, in the policy in `meta`, in
+the effects in the outbox, in the tables. `meta.format` holds the number of the
+newest version that has written, `meta.format_version` the build that raised
+it, as `orchestra --version` names it: with the commit, because all builds
+between two releases share a version. Without a number the database is older
+than any.
+
+- The number is recorded in the transaction of the first write, or of the
+  change to the tables. A read records nothing.
+- Every write transaction, on taking its lock, compares the number before it
+  reads anything else, and ends there if the number is higher than its own. The
+  database may have changed hands since it was opened.
+- Opening compares too, before the tables are touched, so reads are refused the
+  same way. The message names the build that is needed and the one that refuses.
+
+A test holds a sample of everything stored, with every field and variant, next
+to the number. It fails when the sample changes and the number does not. It
+cannot see a new meaning of an old field; that is for the author to notice.
+
+### 6.2 `run` becomes the new version
+
+Between two rounds, when no effect or poll is under way, `run` compares the
+file at the path it was started from with the one it is executing. The path is
+settled at start (afterwards the system names a deleted file), and a symlink is
+followed anew each time. Another file counts once two rounds saw the same one:
+it may be half copied.
+
+1. **Ask.** `run` starts the new binary with its own arguments and
+   `--accept <db>`. It reads the config, checks the number, decodes the state,
+   writes nothing and prints `orchestra <version>`. Anything else is a no, also
+   from a binary that does not know the option. After a no `run` says so once,
+   stays on the old version and asks again when the binary or the config
+   changes. A config that names another database is a no as well: `run` does not
+   change databases (§2.1).
+2. **`exec`.** The process becomes the new binary: same pid, arguments, stdout
+   and stderr. One line on stderr names both versions. The run lock belongs to
+   the open file, which is handed on in `ORCHESTRA_RUN_LOCK`
+   (`<pid>:<descriptor>`), so the lock is never free in between. If `exec`
+   fails, the old version works on.
+
+Stop signals are blocked from the last look at them until the new version
+handles them. One that came before wins over the upgrade; a later one ends the
+new version after its first round at most.
+
+A higher number in the database is a reason to do both at once, without the
+second look: `run` cannot write a thing any more. That can happen while an
+effect is under way, when an agent reports through the new binary. The effect
+is carried out by then, so its result is recorded through the new binary, with
+`orchestra ack <id> [--handle=H | --fail=E]`; a later version must keep
+understanding that form, as it must `run`'s arguments. A result that asks for a
+retry is not recorded: the effect runs again when its lease ends. Without a new
+binary that accepts, `run` writes nothing, prints what is left to `ack`, and
+returns an error with the version that is needed.

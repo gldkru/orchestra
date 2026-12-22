@@ -4,6 +4,7 @@
 mod project;
 mod run;
 mod sim;
+mod upgrade;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -15,7 +16,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "orchestra", version = env!("ORCHESTRA_VERSION"), about = "Supervise parallel coding agents: deterministic engine, pluggable adapters")]
+#[command(name = "orchestra", version = orchestra_runtime::VERSION, about = "Supervise parallel coding agents: deterministic engine, pluggable adapters")]
 struct Cli {
     /// Engine policy, runtime and adapter configuration.
     /// Default: `.orchestra/orchestra.toml` of the project around the current
@@ -122,6 +123,10 @@ enum Cmd {
     Run {
         #[arg(long)]
         once: bool,
+        /// Asked by an older `run` before it becomes this binary (RFC 0004
+        /// §6.2): only say whether this config and this database will do.
+        #[arg(long, hide = true, value_name = "DB")]
+        accept: Option<PathBuf>,
     },
     /// Run an adapter that ships with orchestra (`orca`, `locktender`, `omp`,
     /// `host`).
@@ -214,6 +219,7 @@ enum QueueSignal {
 }
 
 fn main() -> Result<()> {
+    let inherited = upgrade::inherited_lock();
     let cli = Cli::parse();
     if let Cmd::Sim(args) = &cli.cmd {
         return sim::run(args, cli.json);
@@ -229,6 +235,9 @@ fn main() -> Result<()> {
         None => discover(&std::env::current_dir()?).context("no .orchestra/orchestra.toml here; run `orchestra init` in the project")?,
     };
     let fc = FileConfig::load(&config)?;
+    if let Cmd::Run { accept: Some(db), .. } = &cli.cmd {
+        return upgrade::accept(&fc, db);
+    }
     let mut store = open_store(&fc)?;
     let event = match cli.cmd {
         Cmd::Sim(_) | Cmd::Init | Cmd::Adapter { .. } => unreachable!("handled above"),
@@ -268,7 +277,7 @@ fn main() -> Result<()> {
             let r = store.settle(now(), effect, status, fail.as_deref(), Some(ev))?;
             return finish(&fc, &mut store, r.map(|s| vec![(s.results, s.effects)]).unwrap_or_default(), cli.json);
         }
-        Cmd::Run { once } => return run::run(fc, store, once, cli.json),
+        Cmd::Run { once, .. } => return run::run(fc, store, inherited, once, cli.json),
         Cmd::Event => {
             let events: Vec<Event> = std::io::stdin()
                 .lock()

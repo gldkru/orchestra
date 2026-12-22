@@ -4,11 +4,13 @@
 //! when somebody has to act, which wakes that agent. State is on disk, so
 //! reports that arrive in between are picked up by the next `run`.
 
+use crate::upgrade::{self, Upgrade};
 use crate::{finish, write_board};
 use anyhow::Result;
 use orchestra_core::{DecisionKind, Event, view};
 use orchestra_runtime::driver::{self, Outcome};
-use orchestra_runtime::{FileConfig, Store, executor, now};
+use orchestra_runtime::{FileConfig, NewerFormat, Store, executor, now};
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Newest decision and manual effect already handed to a caller of `run`.
@@ -20,17 +22,36 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Result<()> {
-    let _lock = store.start_run()?;
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+/// SIGINT or SIGTERM has arrived.
+pub fn stopped() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+/// `inherited`: the run lock, if this process was `run` in another version.
+pub fn run(fc: FileConfig, mut store: Store, inherited: Option<File>, once: bool, json: bool) -> Result<()> {
+    let mut upgrade = Upgrade::new(&fc, || store.start_run(inherited))?;
+    for signal in upgrade::STOP_SIGNALS {
         // SAFETY: the handler only stores to an atomic. The round in progress
         // finishes, so no effect is left half recorded.
         unsafe { libc::signal(signal, stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
+    // The version before this one blocked them for the change.
+    upgrade::hold_signals(false);
+    match work(fc, &mut store, &mut upgrade, once, json) {
+        Err(e) => upgrade.required(e.downcast::<NewerFormat>()?),
+        done => done,
+    }
+}
+
+fn work(mut fc: FileConfig, store: &mut Store, upgrade: &mut Upgrade, once: bool, json: bool) -> Result<()> {
     let mut next_tick = 0;
     let mut next_poll = vec![0; fc.polls.len()];
     let mut edited = None;
     loop {
+        upgrade.look(&fc);
+        if stopped() {
+            return Ok(());
+        }
         if let Some(new) = reload(&fc, &mut edited) {
             store.keep_events = new.runtime.keep_events;
             store.switch_policy(new.engine.clone())?;
@@ -41,14 +62,14 @@ pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Resu
         let t = now();
         if t >= next_tick {
             let s = store.submit(t, &[Event::Tick])?;
-            finish(&fc, &mut store, vec![(s.results, s.effects)], json)?;
+            finish(&fc, store, vec![(s.results, s.effects)], json)?;
             next_tick = t + fc.runtime.tick_secs;
         }
-        let d = executor::drain(&mut store, &fc, now())?;
+        let d = executor::drain(store, &fc, now())?;
         let worked = d.done + d.failed + d.retried > 0;
         if worked {
             eprintln!("drained: {d:?}");
-            write_board(&fc, &store)?;
+            write_board(&fc, store)?;
         }
         for (poll, next) in fc.polls.iter().zip(&mut next_poll) {
             if now() < *next {
@@ -59,7 +80,7 @@ pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Resu
             }
             *next = now() + poll.every_secs;
         }
-        if once || STOP.load(Ordering::Relaxed) {
+        if once || stopped() {
             return Ok(());
         }
         if worked {
@@ -67,7 +88,7 @@ pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Resu
         }
         // Reports and polls write from other processes.
         store.submit(now(), &[])?;
-        if hand_over(&store)? {
+        if hand_over(store)? {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(fc.runtime.poll_millis));
