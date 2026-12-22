@@ -143,6 +143,19 @@ fn failed_checks_carry_the_log_to_the_worker() {
 }
 
 #[test]
+fn programs_are_found_on_path_by_default() {
+    let w = World::new();
+    w.done("h1");
+    w.settle();
+    w.ticket("merged", None);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_orchestra"), w.path("orchestra")).unwrap();
+    let path = format!("{}:{}", w.dir.path().display(), std::env::var("PATH").unwrap());
+    let mut sync = w.command(ADAPTER, &["sync"]);
+    ok(sync.env("PATH", path).env_remove("ORCHESTRA_BIN").env_remove("LOCKTENDER_BIN").output().unwrap());
+    assert_eq!(w.task(), ("Landed".into(), 0));
+}
+
+#[test]
 fn an_unreachable_queue_host_is_transient() {
     let w = World::new();
     script(&w.path("ssh"), "exit 255");

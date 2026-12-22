@@ -25,7 +25,8 @@ on() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "$(printf '%q ' "$@")" || rc=$?
     ((rc == 255)) && return 75
   else
-    "$@" || rc=$?
+    # `command`: the functions below carry the names of the programs they run.
+    command "$@" || rc=$?
   fi
   return "$rc"
 }
