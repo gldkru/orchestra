@@ -161,7 +161,9 @@ enum Report {
 
 #[derive(Subcommand)]
 enum QueueSignal {
+    /// A queued branch went into the base branch: its task is done.
     Landed {
+        /// The task's branch.
         #[arg(long)]
         branch: String,
         /// The branch commit that went in, not the merge commit. Another one
@@ -172,19 +174,36 @@ enum QueueSignal {
         #[arg(long)]
         main: Option<String>,
     },
+    /// The queue threw a branch out: its worker gets rework, or the
+    /// coordinator a decision after too many rejections. Give exactly one of
+    /// `--conflict`, `--checks`, `--other`.
     Rejected {
+        /// The task's branch.
         #[arg(long)]
         branch: String,
+        /// The branch commit that was queued. A report on another one is stale
+        /// and only noted.
         #[arg(long)]
         head: String,
+        /// A conflicting file, repeatable: the worker rebases onto the base
+        /// branch. Excludes `--checks` and `--other`.
         #[arg(long)]
         conflict: Vec<String>,
+        /// The log of the failed checks, sent to the worker to fix. Excludes
+        /// `--conflict` and `--other`.
         #[arg(long)]
         checks: Option<String>,
+        /// Any other reason, sent to the worker to act on. Excludes
+        /// `--conflict` and `--checks`.
         #[arg(long)]
         other: Option<String>,
     },
-    Flake { test: String },
+    /// A test failed on the base branch by chance: opens a decision for the
+    /// coordinator.
+    Flake {
+        /// Name of the test.
+        test: String,
+    },
 }
 
 fn main() -> Result<()> {
