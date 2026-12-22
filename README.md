@@ -6,7 +6,8 @@
 
 <p align="center">
   <a href="https://github.com/gldkru/orchestra/actions/workflows/ci.yml"><img src="https://github.com/gldkru/orchestra/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0">
+  <a href="https://github.com/gldkru/orchestra/releases"><img src="https://img.shields.io/github/v/release/gldkru/orchestra?include_prereleases&sort=semver" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="Status: alpha">
 </p>
 
@@ -45,10 +46,17 @@ cargo build --release
 
 ## Quick start
 
-Building needs a Rust toolchain with edition 2024; running needs Linux or macOS and `git`, and the bundled adapters also need `bash` and `jq`.
+Running needs Linux or macOS and `git`; the bundled adapters also need `bash` and `jq`. Take a binary from [GitHub Releases](https://github.com/gldkru/orchestra/releases/latest):
 
 ```bash
-cargo install --path crates/orchestra-cli
+v=v0.2.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, x86_64-apple-darwin, aarch64-apple-darwin
+curl -fsSL "https://github.com/gldkru/orchestra/releases/download/$v/orchestra-$v-$t.tar.gz" | tar xz
+install -m 755 "orchestra-$v-$t/orchestra" ~/.local/bin/
+```
+
+or build it with a Rust toolchain that knows edition 2024: `cargo install --path crates/orchestra-cli`. Upgrading from 0.1 takes [one extra step](CHANGELOG.md#020---2026-12-22).
+
+```bash
 cd ~/my-project
 orchestra init                    # creates .orchestra/; edit .orchestra/orchestra.toml
 ```

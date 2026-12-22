@@ -10,6 +10,8 @@ adapters perform; the simulator proves it.
    `## Log` at the end of every session that changed something.
 2. Behavior changes start in the RFCs (`docs/rfc/`); code follows them.
 3. Build and test on the Linux build host, not a laptop.
+4. User-visible change: add it to `CHANGELOG.md` under `[Unreleased]`, and new
+   options to `orchestra.example.toml`.
 
 ## Core invariants (do not break)
 
@@ -36,6 +38,16 @@ ORCHESTRA_BLESS=1 cargo test -p orchestra-core --release --test golden   # after
 
 A new failure class gets a protocol test (single step) or a simulator
 fault (`sim::Behavior`) plus an invariant, never only a fix.
+
+## Releasing
+
+1. Set `version` in `Cargo.toml` (and `Cargo.lock`), give the `[Unreleased]`
+   notes a `## [X.Y.Z] - date` heading, update the links at the end of
+   `CHANGELOG.md` and the version in the README's install command.
+2. Push `main`, then `gh workflow run release.yml`: it builds every archive and
+   publishes nothing.
+3. Green: `git tag -a vX.Y.Z -m "Orchestra X.Y.Z"` and push the tag. The
+   release text is that changelog section.
 
 ## Context pointers
 
