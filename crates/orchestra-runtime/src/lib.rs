@@ -4,12 +4,17 @@
 
 pub mod config;
 pub mod driver;
+pub mod exe;
 pub mod executor;
 pub mod repo;
 pub mod store;
 
 pub use config::FileConfig;
-pub use store::Store;
+pub use store::{NewerFormat, Store};
+
+/// This build: the package version, and its commit when known (`build.rs`).
+/// The version alone is the same for every build between two releases.
+pub const VERSION: &str = env!("ORCHESTRA_VERSION");
 
 /// Wall clock in unix seconds, the only clock the runtime reads.
 pub fn now() -> orchestra_core::Ts {

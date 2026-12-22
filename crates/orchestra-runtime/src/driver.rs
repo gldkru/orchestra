@@ -3,13 +3,12 @@
 //! providers: any language, crash- and timeout-isolated.
 
 use crate::config::{FileConfig, HandleConfig, PollConfig};
+use crate::exe;
 use orchestra_core::Outgoing;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// EX_TEMPFAIL from sysexits.h: retry later.
@@ -37,13 +36,9 @@ pub fn run_poll(poll: &PollConfig, fc: &FileConfig) -> Outcome {
     exec(&poll.cmd, &poll.env, &[], &[], poll.timeout_secs, fc)
 }
 
-/// How adapters and agents call back: this binary with this config. Taken at
-/// first use, before an upgrade can replace the file.
-static EXE: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::current_exe().ok());
-
 /// Wait for a child that leads its own process group; `None` = killed after
 /// `timeout_secs`. The rest of the group goes in either case.
-pub(crate) fn wait(child: &mut Child, timeout_secs: u64) -> std::io::Result<Option<ExitStatus>> {
+pub fn wait(child: &mut Child, timeout_secs: u64) -> std::io::Result<Option<ExitStatus>> {
     let pid = child.id() as i32;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let status = loop {
@@ -79,7 +74,8 @@ fn exec(
         .current_dir(&fc.dir)
         .env("ORCHESTRA_CONFIG", &fc.path)
         .env("ORCHESTRA_BASE_REF", &fc.engine.engine.base_ref)
-        .envs(EXE.as_ref().map(|p| ("ORCHESTRA_BIN", p)))
+        // How adapters and agents call back, with the config above.
+        .env("ORCHESTRA_BIN", exe::path())
         .envs(&fc.env)
         .envs(env)
         .envs(context.iter().map(|(k, v)| (k, v)))

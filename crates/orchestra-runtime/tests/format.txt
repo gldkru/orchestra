@@ -1,0 +1,448 @@
+format 1
+{
+  "outbox": [
+    {
+      "base": "text",
+      "branch": "text",
+      "id": 1,
+      "op": "create_workspace",
+      "role": "Worker",
+      "task": "text"
+    },
+    {
+      "id": 1,
+      "op": "remove_workspace",
+      "task": "text",
+      "workspace": "text"
+    },
+    {
+      "branch": "text",
+      "brief": [
+        "text"
+      ],
+      "id": 1,
+      "message": {
+        "kind": "nudge"
+      },
+      "op": "start_session",
+      "pool": "text",
+      "profile": "text",
+      "role": "Worker",
+      "session": 1,
+      "task": "text",
+      "workspace": "text"
+    },
+    {
+      "handle": "text",
+      "id": 1,
+      "message": {
+        "kind": "nudge"
+      },
+      "op": "send_message",
+      "session": 1,
+      "task": "text"
+    },
+    {
+      "checkpoint": true,
+      "handle": "text",
+      "id": 1,
+      "op": "stop_session",
+      "session": 1,
+      "task": "text"
+    },
+    {
+      "branch": "text",
+      "head": "text",
+      "id": 1,
+      "op": "enqueue",
+      "priority": "text",
+      "task": "text"
+    },
+    {
+      "branch": "text",
+      "id": 1,
+      "op": "dequeue",
+      "task": "text"
+    },
+    {
+      "decision": 1,
+      "id": 1,
+      "kind": "leak",
+      "op": "notify",
+      "task": "text",
+      "text": "text"
+    }
+  ],
+  "policy_json": {
+    "brief": {
+      "include": [
+        "text"
+      ],
+      "pool_include": [
+        {
+          "files": [
+            "text"
+          ],
+          "pool": "text"
+        }
+      ],
+      "review_include": [
+        "text"
+      ]
+    },
+    "engine": {
+      "base_ref": "text",
+      "branch_prefix": "text",
+      "budget_cents": 1,
+      "budget_overrun_pct": 1,
+      "evidence_tiers": [
+        "S"
+      ],
+      "max_attempts": 1,
+      "max_rejections": 1,
+      "max_report_fixes": 1,
+      "max_returns": 1,
+      "max_review_attempts": 1,
+      "park_idle_after_secs": 1,
+      "priorities": [
+        "text"
+      ],
+      "queue_silent_secs": 1,
+      "stall_secs": 1,
+      "stop_worker_on_enqueue": true
+    },
+    "lanes": [
+      {
+        "max_enqueued": 1,
+        "name": "text",
+        "next": 1
+      }
+    ],
+    "pools": [
+      {
+        "capabilities": [
+          "text"
+        ],
+        "max_active": 1,
+        "max_sessions": 1,
+        "name": "text"
+      }
+    ],
+    "profiles": [
+      {
+        "escalate_to": "text",
+        "name": "text",
+        "pool": "text",
+        "provider": "text"
+      }
+    ],
+    "providers": [
+      {
+        "max_active": 1,
+        "name": "text"
+      }
+    ],
+    "review": {
+      "L": "text",
+      "M": "text",
+      "S": "text"
+    },
+    "routing": {
+      "default": "text",
+      "rules": [
+        {
+          "kind": "text",
+          "profile": "text",
+          "tier": "S"
+        }
+      ]
+    }
+  },
+  "state": {
+    "cooldown": {
+      "text": 1
+    },
+    "decisions": [
+      {
+        "created": 1,
+        "id": 1,
+        "kind": "leak",
+        "open": true,
+        "task": 1,
+        "text": "text"
+      }
+    ],
+    "holds": {
+      "text": {
+        "enqueue": true,
+        "name": "text",
+        "pool": "text",
+        "reason": "text",
+        "since": 1
+      }
+    },
+    "lane_holder": {
+      "text": 1
+    },
+    "lane_next": {
+      "text": 1
+    },
+    "next_effect": 1,
+    "next_session": 1,
+    "now": 1,
+    "pending": {
+      "1": {
+        "Workspace": {
+          "role": "Worker",
+          "task": 1
+        }
+      },
+      "2": {
+        "Session": {
+          "session": 1,
+          "task": 1
+        }
+      },
+      "3": {
+        "Enqueue": {
+          "task": 1
+        }
+      },
+      "4": {
+        "Message": {
+          "session": 1,
+          "task": 1
+        }
+      },
+      "5": {
+        "Stop": {
+          "session": 1
+        }
+      },
+      "6": {
+        "Remove": {
+          "task": 1
+        }
+      },
+      "7": "Fire"
+    },
+    "pressure": [
+      "text"
+    ],
+    "sessions": {
+      "1": {
+        "ext": "text",
+        "id": 1,
+        "nudged": true,
+        "pool": "text",
+        "profile": "text",
+        "provider": "text",
+        "role": "Worker",
+        "since": 1,
+        "state": "Starting",
+        "task": 1
+      },
+      "2": {
+        "ext": "text",
+        "id": 2,
+        "nudged": true,
+        "pool": "text",
+        "profile": "text",
+        "provider": "text",
+        "role": "Worker",
+        "since": 1,
+        "state": "Busy",
+        "task": 1
+      },
+      "3": {
+        "ext": "text",
+        "id": 3,
+        "nudged": true,
+        "pool": "text",
+        "profile": "text",
+        "provider": "text",
+        "role": "Worker",
+        "since": 1,
+        "state": "Idle",
+        "task": 1
+      }
+    },
+    "tally": {
+      "text": {
+        "cents": 1,
+        "landed": 1,
+        "lost": 1,
+        "rejected": 1,
+        "returned": 1,
+        "sessions": 1
+      }
+    },
+    "tasks": [
+      {
+        "after": [
+          1
+        ],
+        "attempt": 1,
+        "base": "text",
+        "branch": "text",
+        "budget_accepted": true,
+        "cost_granted": 1,
+        "created": 1,
+        "enqueued_head": "text",
+        "escalated_from": "Queued",
+        "handover": 1,
+        "handover_secs": 1,
+        "head": "text",
+        "human_approved": true,
+        "landed_at": 1,
+        "level": 1,
+        "ordinals": {
+          "text": 1
+        },
+        "outside_claims": [
+          "text"
+        ],
+        "pending": 1,
+        "phase": "Queued",
+        "profile": "text",
+        "rank": 1,
+        "rejections": 1,
+        "report_fixes": 1,
+        "resume": {
+          "kind": "nudge"
+        },
+        "returns": 1,
+        "review_attempt": 1,
+        "review_passed": true,
+        "review_workspace": "text",
+        "reviewer": 1,
+        "revision": "text",
+        "since": 1,
+        "spec": {
+          "after": [
+            "text"
+          ],
+          "branch": "text",
+          "brief": [
+            "text"
+          ],
+          "budget_cents": 1,
+          "budget_lines": 1,
+          "claims": [
+            "text"
+          ],
+          "human_gate": true,
+          "key": "text",
+          "kind": "text",
+          "lanes": [
+            "text"
+          ],
+          "priority": "text",
+          "profile": "text",
+          "requires": [
+            "text"
+          ],
+          "stacked_on": "text",
+          "tier": "S",
+          "title": "text"
+        },
+        "spent": {
+          "text": 1
+        },
+        "stacked_on": 1,
+        "time_in": {
+          "Queued": 1
+        },
+        "worker": 1,
+        "workspace": "text"
+      }
+    ]
+  },
+  "tables": [
+    "CREATE TABLE events ( seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, admit INTEGER NOT NULL, json TEXT NOT NULL )",
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE outbox ( id INTEGER PRIMARY KEY, op TEXT NOT NULL, task TEXT, json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, error TEXT, settled INTEGER NOT NULL DEFAULT 0 )",
+    "CREATE INDEX outbox_ready ON outbox (status, next_at)",
+    "CREATE INDEX outbox_task ON outbox (task, id)",
+    "CREATE TABLE snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, json TEXT NOT NULL)"
+  ],
+  "variants": {
+    "decision": [
+      "question",
+      "escalation",
+      "budget_exceeded",
+      "cost_exceeded",
+      "landed_other",
+      "human_gate",
+      "main_flake",
+      "leak",
+      "queue_silent"
+    ],
+    "message": [
+      {
+        "kind": "nudge"
+      },
+      {
+        "kind": "answer",
+        "text": "text"
+      },
+      {
+        "findings": "text",
+        "kind": "return"
+      },
+      {
+        "kind": "fix_report",
+        "problem": "text"
+      },
+      {
+        "kind": "rebase",
+        "onto": "text",
+        "reason": "text"
+      },
+      {
+        "kind": "renumber",
+        "lane": "text",
+        "to": 1
+      },
+      {
+        "kind": "rejected",
+        "reason": "text"
+      },
+      {
+        "kind": "resume",
+        "reason": "text"
+      },
+      {
+        "also": {
+          "kind": "nudge"
+        },
+        "changes": "text",
+        "kind": "revised"
+      }
+    ],
+    "phase": [
+      "Queued",
+      "Provisioning",
+      "Starting",
+      "Running",
+      "WaitingAnswer",
+      "ReviewQueued",
+      "InReview",
+      "Approved",
+      "AwaitingHuman",
+      "Enqueued",
+      "Landed",
+      "Escalated",
+      "Cancelled"
+    ],
+    "role": [
+      "Worker",
+      "Reviewer"
+    ],
+    "tier": [
+      "S",
+      "M",
+      "L"
+    ]
+  }
+}

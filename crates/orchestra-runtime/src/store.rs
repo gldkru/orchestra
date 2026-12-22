@@ -2,12 +2,46 @@
 //! effect outbox. One `BEGIN IMMEDIATE` per batch: events, resulting effects,
 //! the state and the compaction of the log commit together or not at all.
 
+use crate::{VERSION, driver};
 use anyhow::{Context, Result, bail};
-use orchestra_core::{Config, Event, Outcome, Outgoing, State, Ts, admit, apply};
-use rusqlite::{Connection, OptionalExtension, params};
+use orchestra_core::{Config, EffectId, Event, Outcome, Outgoing, State, Ts, admit, apply};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read, Seek, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+/// The format of what is stored here (RFC 0004 §6). A binary never writes to
+/// a database with a higher number.
+///
+/// Raise it with every change after which an older binary would lose or
+/// misread something: a field or variant in the serialized `State`, `Config`
+/// or `Effect`, a table or column, but also a new meaning or a wider number
+/// behind the same JSON. `tests/format.rs` fails when the shape changes and
+/// this does not; the last two it cannot see.
+pub const FORMAT: u32 = 1;
+
+/// The database belongs to a newer orchestra; nothing was written.
+#[derive(Debug)]
+pub struct NewerFormat {
+    pub format: u32,
+    /// The build that raised the format, as its `VERSION`.
+    pub version: String,
+    /// Effects this process carried out and could not record any more.
+    pub unrecorded: Vec<(EffectId, driver::Outcome)>,
+}
+
+impl std::fmt::Display for NewerFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the state here needs orchestra {} or newer (format {}); this one, {VERSION}, writes format {FORMAT} and would lose data",
+            self.version, self.format
+        )
+    }
+}
+
+impl std::error::Error for NewerFormat {}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -61,50 +95,119 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path, cfg: Config, keep_events: u64) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.execute_batch(SCHEMA)?;
-        let state = State::new(&cfg);
-        let run_lock = path.with_extension("run");
-        let mut store = Store { conn, cfg, state, seq: -1, run_lock, running: false, policy_change: None, keep_events };
+        let mut store = Self::over(conn, path, cfg, keep_events)?;
+        // Before anything that could change the file.
+        store.check_format()?;
+        store.conn.pragma_update(None, "journal_mode", "WAL")?;
+        store.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        store.migrate()?;
         store.refresh()?;
-        store.add_settled_column()?;
         Ok(store)
     }
 
-    /// A database of 0.2.0 has no `outbox.settled`. Its settled rows get 0:
-    /// older than any event.
-    fn add_settled_column(&mut self) -> Result<()> {
-        let missing = |conn: &Connection| {
-            conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'settled')", [], |r| r.get::<_, bool>(0))
+    /// Could this version go on with the database at `path`? Changes nothing.
+    pub fn accept(path: &Path, cfg: Config) -> Result<()> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| format!("open {}", path.display()))?;
+        let mut store = Self::over(conn, path, cfg, 0)?;
+        store.check_format()?;
+        store.refresh()
+    }
+
+    fn over(conn: Connection, path: &Path, cfg: Config, keep_events: u64) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        let state = State::new(&cfg);
+        Ok(Store { conn, cfg, state, seq: -1, run_lock: path.with_extension("run"), running: false, policy_change: None, keep_events })
+    }
+
+    /// Create the tables, or bring those of an older version up to date.
+    /// Tables that are current already are not touched, so a read by a newer
+    /// version does not raise the number under an older `run`.
+    fn migrate(&mut self) -> Result<()> {
+        // The newest change of the tables. A database of 0.2.0 lacks it; its
+        // settled rows get 0: older than any event.
+        let current = |conn: &Connection| {
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'settled')", [], |r| r.get::<_, bool>(0))
         };
-        if missing(&self.conn)? {
-            self.locked(|s| {
-                // Another process may have added it while this one waited.
-                if missing(&s.conn)? {
-                    s.conn.execute_batch("ALTER TABLE outbox ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")?;
-                }
-                Ok(())
-            })?;
+        if current(&self.conn)? {
+            return Ok(());
         }
-        Ok(())
+        let began = self.begin()?;
+        let result = (|| {
+            self.conn.execute_batch(SCHEMA)?;
+            self.refresh()?;
+            if !current(&self.conn)? {
+                self.conn.execute_batch("ALTER TABLE outbox ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")?;
+            }
+            self.record_format()
+        })();
+        self.end(began, result)
+    }
+
+    /// The recorded format, 0 before there was one. An error if it is higher
+    /// than this binary's.
+    fn check_format(&self) -> Result<u32> {
+        let known: bool = self.conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'meta')")?.query_row([], |r| r.get(0))?;
+        let Some(format) = (if known { self.meta("format")? } else { None }) else { return Ok(0) };
+        let format: u32 = format.parse().context("meta.format is not a number")?;
+        if format > FORMAT {
+            let version = self.meta("format_version")?.unwrap_or_else(|| "?".into());
+            return Err(NewerFormat { format, version, unrecorded: Vec::new() }.into());
+        }
+        Ok(format)
+    }
+
+    fn record_format(&self) -> Result<()> {
+        self.put_meta("format", &FORMAT.to_string())?;
+        self.put_meta("format_version", VERSION)
+    }
+
+    /// Start a write transaction, unless the database belongs to a newer
+    /// version. Every write goes through here. Returns what `end` needs.
+    fn begin(&self) -> Result<(u32, u64)> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match self.check_format() {
+            Ok(format) => Ok((format, self.conn.total_changes())),
+            Err(e) => {
+                self.conn.execute_batch("ROLLBACK")?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Commit, or roll back on error. The first transaction of this version
+    /// that wrote something also records the format.
+    fn end<T>(&self, (format, changes): (u32, u64), result: Result<T>) -> Result<T> {
+        let result = result.and_then(|value| {
+            if format < FORMAT && self.conn.total_changes() != changes {
+                self.record_format()?;
+            }
+            Ok(value)
+        });
+        self.conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        result
     }
 
     /// Become the project's `run`: take its lock, which lasts as long as the
     /// returned file, and record this policy. Fails if another one is active.
-    pub fn start_run(&mut self) -> Result<File> {
+    /// `inherited` is the locked file of the version this process ran before.
+    pub fn start_run(&mut self, inherited: Option<File>) -> Result<File> {
         self.locked(|s| {
             let path = &s.run_lock;
             let mut f = File::options().create(true).truncate(false).read(true).write(true).open(path).with_context(|| format!("open {}", path.display()))?;
-            match f.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => {
-                    let mut pid = String::new();
-                    f.read_to_string(&mut pid)?;
-                    bail!("`orchestra run` is already active here (pid {}); it returns when someone is needed", pid.trim());
+            let id = |f: &File| f.metadata().map(|m| (m.dev(), m.ino()));
+            let here = id(&f)?;
+            if let Some(held) = inherited.filter(|held| id(held).is_ok_and(|held| held == here)) {
+                f = held;
+            } else {
+                match f.try_lock() {
+                    Ok(()) => {}
+                    Err(TryLockError::WouldBlock) => {
+                        let mut pid = String::new();
+                        f.read_to_string(&mut pid)?;
+                        bail!("`orchestra run` is already active here (pid {}); it returns when someone is needed", pid.trim());
+                    }
+                    Err(TryLockError::Error(e)) => return Err(e.into()),
                 }
-                Err(TryLockError::Error(e)) => return Err(e.into()),
             }
             f.set_len(0)?;
             f.rewind()?;
@@ -166,8 +269,8 @@ impl Store {
         let new = fingerprint(&json);
         let old = self.meta("policy")?;
         if old.as_deref() != Some(new.as_str()) || self.meta("policy_json")?.is_none() {
-            self.set_meta("policy", &new)?;
-            self.set_meta("policy_json", &json)?;
+            self.put_meta("policy", &new)?;
+            self.put_meta("policy_json", &json)?;
         }
         if let Some(old) = old.filter(|old| *old != new) {
             self.policy_change = Some((old, new));
@@ -206,17 +309,14 @@ impl Store {
         Ok(())
     }
 
-    /// Run `f` inside `BEGIN IMMEDIATE` on an up-to-date state. On error the
-    /// transaction rolls back and the cache is dropped (it may be ahead).
+    /// Run `f` inside a write transaction on an up-to-date state. On error it
+    /// rolls back and the cache is dropped (it may be ahead).
     fn locked<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let began = self.begin()?;
         let result = self.refresh().and_then(|_| f(self));
-        match &result {
-            Ok(_) => self.conn.execute_batch("COMMIT")?,
-            Err(_) => {
-                self.conn.execute_batch("ROLLBACK")?;
-                self.seq = -1;
-            }
+        let result = self.end(began, result);
+        if result.is_err() {
+            self.seq = -1;
         }
         result
     }
@@ -361,15 +461,19 @@ impl Store {
     }
 
     pub fn mark(&mut self, id: u64, status: &str) -> Result<()> {
-        self.conn.prepare_cached("UPDATE outbox SET status = ?2 WHERE id = ?1")?.execute(params![id as i64, status])?;
-        Ok(())
+        self.locked(|s| {
+            s.conn.prepare_cached("UPDATE outbox SET status = ?2 WHERE id = ?1")?.execute(params![id as i64, status])?;
+            Ok(())
+        })
     }
 
     pub fn retry_later(&mut self, id: u64, attempts: u32, next_at: Ts, error: &str) -> Result<()> {
-        self.conn
-            .prepare_cached("UPDATE outbox SET status = 'pending', attempts = ?2, next_at = ?3, error = ?4 WHERE id = ?1")?
-            .execute(params![id as i64, attempts, next_at as i64, error])?;
-        Ok(())
+        self.locked(|s| {
+            s.conn
+                .prepare_cached("UPDATE outbox SET status = 'pending', attempts = ?2, next_at = ?3, error = ?4 WHERE id = ?1")?
+                .execute(params![id as i64, attempts, next_at as i64, error])?;
+            Ok(())
+        })
     }
 
     /// Effects the executor will still run by itself.
@@ -395,6 +499,12 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let began = self.begin()?;
+        self.end(began, self.put_meta(key, value))
+    }
+
+    /// Inside a transaction.
+    fn put_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![key, value])?;
         Ok(())
     }

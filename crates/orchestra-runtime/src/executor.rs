@@ -3,7 +3,7 @@
 
 use crate::config::FileConfig;
 use crate::driver::{self, Outcome};
-use crate::store::{Leased, Store};
+use crate::store::{Leased, NewerFormat, Store};
 use anyhow::Result;
 use orchestra_core::{Effect, Event, Outgoing, Ts};
 use std::collections::BTreeMap;
@@ -16,7 +16,9 @@ pub struct Drained {
     pub manual: usize,
 }
 
-/// Lease, run and settle one round of runnable effects.
+/// Lease, run and settle one round of runnable effects. If a newer version
+/// takes the database over meanwhile, the error (`NewerFormat`) carries the
+/// results.
 pub fn drain(store: &mut Store, fc: &FileConfig, now: Ts) -> Result<Drained> {
     let rt = &fc.runtime;
     let leased = store.lease(now, rt.lease_secs, rt.max_parallel * 4)?;
@@ -59,24 +61,35 @@ pub fn drain(store: &mut Store, fc: &FileConfig, now: Ts) -> Result<Drained> {
             .collect();
         threads.into_iter().flat_map(|t| t.join().expect("adapter thread")).collect()
     });
+    let mut newer: Option<NewerFormat> = None;
     for (id, attempts, outcome) in results {
-        match outcome {
+        let outcome = match outcome {
+            Outcome::Transient(e) if attempts + 1 >= rt.max_attempts => Outcome::Permanent(e),
+            other => other,
+        };
+        let recorded = match &outcome {
             Outcome::Done { handle } => {
-                store.settle(now, id, "done", None, Some(Event::EffectOk { effect: id, handle }))?;
                 d.done += 1;
+                store.settle(now, id, "done", None, Some(Event::EffectOk { effect: id, handle: handle.clone() })).map(drop)
             }
-            Outcome::Transient(e) if attempts + 1 < rt.max_attempts => {
-                let backoff = rt.backoff_secs.saturating_mul(1 << attempts.min(10));
-                store.retry_later(id, attempts + 1, now + backoff, &e)?;
+            Outcome::Transient(e) => {
                 d.retried += 1;
+                let backoff = rt.backoff_secs.saturating_mul(1 << attempts.min(10));
+                store.retry_later(id, attempts + 1, now + backoff, e)
             }
-            Outcome::Transient(e) | Outcome::Permanent(e) => {
-                store.settle(now, id, "failed", Some(&e), Some(Event::EffectFailed { effect: id, error: e.clone() }))?;
+            Outcome::Permanent(e) => {
                 d.failed += 1;
+                store.settle(now, id, "failed", Some(e), Some(Event::EffectFailed { effect: id, error: e.clone() })).map(drop)
             }
+        };
+        if let Err(e) = recorded {
+            newer.get_or_insert(e.downcast::<NewerFormat>()?).unrecorded.push((id, outcome));
         }
     }
-    Ok(d)
+    match newer {
+        Some(newer) => Err(newer.into()),
+        None => Ok(d),
+    }
 }
 
 /// Git work an op depends on: branches of other machines before a workspace

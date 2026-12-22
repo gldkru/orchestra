@@ -151,15 +151,26 @@ impl Drop for Running {
 
 /// `run` in the background, past reading its config.
 fn start(p: &Project) -> Running {
+    start_from(p, Path::new(BIN))
+}
+
+fn start_from(p: &Project, bin: &Path) -> Running {
     let lock = p.dir().join(".orchestra/state.run");
     let _ = std::fs::remove_file(&lock);
-    let run = Running(p.command(p.dir(), &["run"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+    let mut command = Command::new(bin);
+    command.arg("run").current_dir(p.dir()).env_remove("ORCHESTRA_CONFIG").env_remove("ORCHESTRA_SESSION");
+    let run = Running(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+    // Its pid is there once it holds the lock.
+    until("run did not start", || std::fs::read_to_string(&lock).is_ok_and(|pid| pid == run.0.id().to_string()));
+    run
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
     let start = Instant::now();
-    while !lock.exists() {
-        assert!(start.elapsed() < Duration::from_secs(20), "run did not start");
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
         std::thread::sleep(Duration::from_millis(5));
     }
-    run
 }
 
 #[test]
@@ -339,6 +350,242 @@ fn without_a_run_a_command_switches_the_policy_and_a_read_does_not() {
     assert!(String::from_utf8_lossy(&tick.stderr).contains("policy changed"), "reads recorded nothing before");
     p.done(&p.commit("work\n")).unwrap();
     assert_eq!(p.status()["tasks"][0]["phase"], "InReview");
+}
+
+/// An installed copy of the binary, replaced the way an upgrade does it.
+struct Installed(PathBuf);
+
+impl Installed {
+    fn new(p: &Project) -> Self {
+        let bin = Installed(p.dir().join(".orchestra/orchestra"));
+        bin.replace(None);
+        bin
+    }
+
+    /// Put `script`, or another copy of the real binary, in its place. `cp`
+    /// writes it: a file this process has open for writing cannot be executed.
+    fn replace(&self, script: Option<&str>) {
+        let (next, source) = (self.0.with_extension("next"), self.0.with_extension("sh"));
+        if let Some(body) = script {
+            std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+        }
+        let from = if script.is_some() { source.as_path() } else { Path::new(BIN) };
+        ok(Command::new("cp").args([from, &next]).output().unwrap());
+        ok(Command::new("chmod").arg("+x").arg(&next).output().unwrap());
+        std::fs::rename(next, &self.0).unwrap();
+    }
+}
+
+type Log = std::io::Lines<std::io::BufReader<std::process::ChildStderr>>;
+
+fn log(run: &mut Running) -> Log {
+    std::io::BufReader::new(run.0.stderr.take().unwrap()).lines()
+}
+
+fn wait_for(log: &mut Log, text: &str) {
+    let mut seen = Vec::new();
+    for line in log {
+        let line = line.unwrap();
+        if line.contains(text) {
+            return;
+        }
+        seen.push(line);
+    }
+    panic!("run ended without {text:?}: {seen:#?}");
+}
+
+/// The database now belongs to a version from the future.
+fn raise_format(p: &Project) {
+    let db = rusqlite::Connection::open(p.dir().join(".orchestra/state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(20)).unwrap();
+    for (key, value) in [("format", "999"), ("format_version", "9.9.9")] {
+        assert_eq!(db.execute("UPDATE meta SET value = ?2 WHERE key = ?1", [key, value]).unwrap(), 1);
+    }
+}
+
+fn stop(run: &Running) {
+    // SAFETY: our own child.
+    unsafe { libc::kill(run.0.id() as i32, libc::SIGTERM) };
+}
+
+const QUEUE: &str = "[handles.enqueue]\ncmd = [\"true\"]\n";
+
+#[test]
+fn run_goes_on_as_the_new_binary_while_a_session_works() {
+    let p = Project::new(&format!("{QUEUE}[[polls]]\ncmd = [\"touch\", \"round\"]\nevery_secs = 0\n"));
+    let round = p.dir().join("round");
+    let bin = Installed::new(&p);
+    let mut run = start_from(&p, &bin.0);
+    let mut log = log(&mut run);
+    let path = p.dir().join(".orchestra/state.run");
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    std::thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let (mut free, mut looks) = (0, 0);
+            while !over.load(relaxed) {
+                let file = std::fs::File::open(&path).unwrap();
+                free += file.try_lock_shared().is_ok() as u32;
+                looks += 1;
+            }
+            (free, looks)
+        });
+        for _ in 0..2 {
+            bin.replace(None);
+            wait_for(&mut log, "upgrading `run`: orchestra ");
+            // The old one says so after its last round, so whoever touches
+            // the file again is the new one, which then follows its own file.
+            std::fs::remove_file(&round).unwrap();
+            until("the new one is not at work", || round.exists());
+        }
+        p.done(&p.commit("work\n")).unwrap();
+        until("the hand-over never ran", || {
+            let o = ok(p.orchestra(p.dir(), &["effects", "--all"]));
+            text(&o).lines().any(|l| l.contains(" enqueue ") && l.contains(" done "))
+        });
+        over.store(true, relaxed);
+        let (free, looks) = watch.join().unwrap();
+        assert!(free == 0 && looks > 0, "the lock was free {free} of {looks} times");
+    });
+    assert_eq!(p.status()["tasks"][0]["phase"], "Enqueued", "the report counts");
+    let head = p.git(&p.worktree(), &["rev-parse", "HEAD"]);
+    ok(p.orchestra(p.dir(), &["queue", "landed", "--branch", "task/a", "--head", &head]));
+    assert_eq!(run.finish(), "all tasks settled\n", "the same output, once");
+    let effects = text(&ok(p.orchestra(p.dir(), &["effects", "--all"])));
+    assert_eq!(effects.matches(" start_session ").count(), 1, "{effects}");
+}
+
+#[test]
+fn a_broken_replacement_leaves_run_at_work() {
+    let p = Project::new(QUEUE);
+    let bin = Installed::new(&p);
+    let mut run = start_from(&p, &bin.0);
+    let mut log = log(&mut run);
+    bin.replace(Some("echo no such thing >&2; exit 2"));
+    wait_for(&mut log, "no such thing");
+    bin.replace(Some("exit 0"));
+    wait_for(&mut log, "does not accept");
+    // Accepts, and then cannot be started.
+    bin.replace(Some("chmod -x \"$0\"; echo orchestra 9.9.9"));
+    wait_for(&mut log, "exec: Permission denied");
+    // `run` still executes effects.
+    p.done(&p.commit("work\n")).unwrap();
+    until("the old one stopped working", || {
+        text(&ok(p.orchestra(p.dir(), &["effects", "--all"]))).lines().any(|l| l.contains(" enqueue ") && l.contains(" done "))
+    });
+    // A good binary has to read the config, too, and gets another chance when
+    // that is repaired.
+    p.config("[[pools]");
+    bin.replace(None);
+    wait_for(&mut log, "does not accept");
+    p.config(QUEUE);
+    wait_for(&mut log, "upgrading");
+    stop(&run);
+    assert_eq!(run.finish(), "");
+}
+
+#[test]
+fn a_stop_signal_wins_over_the_upgrade() {
+    let p = Project::new("");
+    let bin = Installed::new(&p);
+    let mut run = start_from(&p, &bin.0);
+    let mut log = log(&mut run);
+    bin.replace(Some("case \"$*\" in *--accept*) kill -TERM $PPID; echo orchestra 9.9.9;; *) touch ran;; esac"));
+    assert!(!log.any(|l| l.unwrap().contains("upgrading")));
+    assert!(run.0.wait().unwrap().success());
+    assert!(!p.dir().join("ran").exists());
+}
+
+#[test]
+fn a_link_that_points_to_another_binary_is_a_replacement() {
+    let p = Project::new("");
+    let bin = Installed::new(&p);
+    let link = |to: &Path| {
+        let next = p.dir().join(".orchestra/link.next");
+        std::os::unix::fs::symlink(to, &next).unwrap();
+        std::fs::rename(next, p.dir().join(".orchestra/link")).unwrap();
+    };
+    link(&bin.0);
+    let mut run = start_from(&p, &p.dir().join(".orchestra/link"));
+    let mut log = log(&mut run);
+    link(Path::new(BIN));
+    wait_for(&mut log, "upgrading");
+    stop(&run);
+    run.finish();
+}
+
+#[test]
+fn a_newer_database_is_refused_and_not_touched() {
+    let p = Project::new("");
+    let file = p.dir().join(".orchestra/state.db");
+    raise_format(&p);
+    let own = text(&ok(p.orchestra(p.dir(), &["--version"])));
+    let own = format!("this one, {}, writes", own.trim().strip_prefix("orchestra ").unwrap());
+    let before = std::fs::read(&file).unwrap();
+    let commands: [&[&str]; 18] = [
+        &["add", ".orchestra/tasks/t.toml"],
+        &["adopt", ".orchestra/tasks/t.toml"],
+        &["revise", "a", "x"],
+        &["answer", "a", "x"],
+        &["approve", "a"],
+        &["resolve", "1", "retry"],
+        &["cancel", "a"],
+        &["hold", "h", "--reason", "x"],
+        &["release", "h"],
+        &["report", "--session", "1", "heartbeat"],
+        &["queue", "flake", "x"],
+        &["pressure", "work", "high"],
+        &["rate-limited", "models", "9"],
+        &["event"],
+        &["ack", "1"],
+        &["tick"],
+        &["run"],
+        &["run", "--once"],
+    ];
+    for args in commands {
+        let o = p.orchestra(p.dir(), args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("needs orchestra 9.9.9") && err.contains(&own), "{args:?}: {err}");
+        assert!(std::fs::read(&file).unwrap() == before, "{args:?} wrote");
+    }
+}
+
+/// An effect is under way when the new version takes the database over.
+#[test]
+fn a_result_the_old_version_cannot_record_goes_through_the_new_one() {
+    let slow = "[handles.enqueue]\ncmd = [\"sh\", \"-c\", \"touch busy; while [ ! -e go ]; do sleep 0.02; done; echo ticket\"]\n";
+    for replaced in [true, false] {
+        let p = Project::new(slow);
+        let bin = Installed::new(&p);
+        let mut run = start_from(&p, &bin.0);
+        let mut log = log(&mut run);
+        p.done(&p.commit("work\n")).unwrap();
+        until("no effect ran", || p.dir().join("busy").exists());
+        raise_format(&p);
+        // Not the bytes: closing the file moves what is in the WAL into it.
+        let db = rusqlite::Connection::open(p.dir().join(".orchestra/state.db")).unwrap();
+        let commits = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = commits();
+        if replaced {
+            bin.replace(Some("case \"$*\" in *--accept*) echo orchestra 9.9.9;; *) echo \"$$ $*\" >>calls;; esac"));
+        }
+        std::fs::write(p.dir().join("go"), "").unwrap();
+        if replaced {
+            wait_for(&mut log, "-> 9.9.9");
+            let pid = run.0.id();
+            run.finish();
+            let calls = std::fs::read_to_string(p.dir().join("calls")).unwrap();
+            let calls: Vec<&str> = calls.lines().collect();
+            assert!(calls.len() == 2 && calls[0].contains(" ack ") && calls[0].ends_with("--handle=ticket"), "{calls:?}");
+            assert_eq!(calls[1], format!("{pid} run"), "the same process, the same arguments");
+        } else {
+            let said: Vec<String> = log.map(Result::unwrap).collect();
+            let said = said.join("\n");
+            assert!(said.contains("needs orchestra 9.9.9") && said.contains("--handle=ticket"), "{said}");
+            assert!(!run.0.wait().unwrap().success());
+            assert_eq!(commits(), before, "the old version wrote");
+        }
+    }
 }
 
 /// `orchestra adapter orca` against a fake Orca that answers from files and
