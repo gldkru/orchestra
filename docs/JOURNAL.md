@@ -23,3 +23,4 @@
 - 2026-12-22: `[[polls]]` and config reload in `orchestra run`; the adapter's `watch` loop is gone.
 - 2026-12-22: no daemon: `.orchestra/` per project, `run` returns for decisions; git checks and hand-over (`[repo]`); Orca adapter rewritten against the real CLI (idempotent launch, own review checkout, liveness); adapters in the binary.
 - 2026-12-22: help text for `cancel` and `release`; backlog renumbered 1-7; protocol test count 18.
+- 2026-12-22: README rewritten for users; repository on GitHub (private).

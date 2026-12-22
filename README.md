@@ -1,43 +1,120 @@
-# orchestra
+<h1 align="center">Orchestra</h1>
 
-Supervise parallel coding agents with a deterministic engine instead of a
-coordinator's memory.
+<p align="center">
+  <b>Runs a backlog through parallel coding agents: who starts next, what gets reviewed, what goes to the merge queue, and when a person is needed.</b>
+</p>
 
-- **Engine** (`orchestra-core`): a pure reducer decides admission
-  (critical path first, claims, capacity, parking), review gating bound to
-  heads, merge-queue admission (stacking, serialized lanes with ordinals,
-  holds, human gates), watchdogs and bounded retries. Everything that needs
-  a person becomes an explicit decision.
-- **Runtime** (`orchestra-runtime`): SQLite event log, snapshots and a
-  transactional effect outbox; adapters are any executable speaking JSON on
-  stdin (exit 75 = retry).
-- **Simulator**: the same reducer against a seeded fake world with every
-  fault class; invariants after every step, exact makespans in fault-free
-  worlds, optimality versus exhaustive search, fault laws within 4σ.
+<p align="center">
+  <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0">
+  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Status: alpha">
+</p>
 
-There is no server and no daemon: an agent runs `orchestra` in the project
-it works on, and everything it needs lives there in `.orchestra/` (config,
-state, board, briefs), ignored by git.
-
-```
-orchestra init                    # once per project; edit .orchestra/orchestra.toml
-orchestra add tasks.toml          # [[tasks]] key, tier, claims, after, brief...
-orchestra run                     # works until you are needed, then returns
-orchestra answer <task> "..."     # or approve / resolve, as printed; run again
-orchestra status | board | effects
+```mermaid
+flowchart LR
+  T[tasks.toml] --> W[Worker]
+  W -->|question| Y[You or your agent]
+  Y -->|answer| W
+  W -->|done| R[Reviewer]
+  R -->|findings| W
+  R -->|pass| Q[Merge queue]
+  Q -->|rejected| W
+  Q -->|landed| M[main]
 ```
 
-`orchestra run` starts workers and reviewers, checks reports, hands approved
-commits to the merge queue and watches sessions. It returns when a decision
-is waiting or all tasks are settled, so an agent starts it as a background
-command and is woken by its exit. Reports that arrive in between are kept;
-one `run` per project at a time.
+Orchestra is a single Rust binary that an agent runs inside the project it works on. It starts a worker for each task in its own git worktree, checks the worker's report against git, has another agent review exactly that commit and hands the approved commit to your merge queue. The rules live in a deterministic engine, not in a coordinator agent's memory, so a restart or a compacted context loses nothing.
 
-Workers and reviewers report with `orchestra report done|ask|verdict` from
-their own git worktrees; the project is found through git. With `[repo]` a
-report is checked against git before it counts. Adapters for Orca (sessions)
-and Locktender (merge queue) are part of the binary (`orchestra adapter`);
-any other executable works too, and an op without an adapter waits in
-`orchestra effects` for `orchestra ack`.
+There is no server and no daemon. Config, state and briefs live in `.orchestra/` in the project, ignored by git.
 
-Design: `docs/rfc/`. Agent instructions: `AGENTS.md`.
+> **Status: alpha.** The engine is exercised by a built-in simulator with fault injection; running real agents end to end is new. Read [Support tiers](#support-tiers) first.
+
+## Choose your path
+
+| You have | What you get |
+|---|---|
+| **Orca and Locktender** | The full loop. Both adapters are part of the binary; enable the Locktender lines in the config. |
+| **Orca only** | Workers and reviewers run by themselves. `orchestra run` returns with each approved commit; you merge it and confirm. |
+| **Something else** | Write an adapter: any executable that reads JSON on stdin. An operation without one waits in `orchestra effects` until a person or agent performs it and runs `orchestra ack`. |
+
+Just looking? `orchestra sim` runs 100 simulated tasks with crashed sessions, returned reviews and queue rejections in under a second:
+
+```bash
+cargo build --release
+./target/release/orchestra sim
+```
+
+## Quick start
+
+Building needs a Rust toolchain with edition 2024; running needs Linux or macOS and `git`, and the bundled adapters also need `bash` and `jq`.
+
+```bash
+cargo install --path crates/orchestra-cli
+cd ~/my-project
+orchestra init                    # creates .orchestra/; edit .orchestra/orchestra.toml
+```
+
+Describe the work in `.orchestra/tasks/export.toml`:
+
+```toml
+[[tasks]]
+key = "csv-export"
+title = "CSV export"
+tier = "M"                        # S lands without review; M and L get a reviewer
+claims = ["src/export"]           # overlapping tasks never run at once
+brief = [".orchestra/tasks/csv-export.md"]
+
+[[tasks]]
+key = "csv-export-ui"
+tier = "M"
+after = ["csv-export"]            # starts once that one has landed
+human_gate = true                 # you approve before the merge queue
+brief = [".orchestra/tasks/csv-export-ui.md"]
+```
+
+Then:
+
+```bash
+orchestra add .orchestra/tasks/export.toml
+orchestra run                     # returns when somebody is needed
+orchestra answer csv-export "Semicolons, UTF-8 with BOM"
+orchestra run
+```
+
+`orchestra run` returns when a new decision is waiting, when nothing can move without you, or when all tasks are settled. It prints each open item with the command that settles it. An agent in charge starts it as a background command and is woken by its exit; reports that arrive in between are kept.
+
+## Features
+
+- **Admission:** critical path first, within limits per pool and per model provider; tasks that claim the same paths never overlap.
+- **Review bound to a commit:** a verdict counts only for the head it names. The reviewer gets its own checkout.
+- **Reports checked against git:** uncommitted files, an unknown commit, a moved or empty branch are refused in the worker's own shell.
+- **Bounded retries:** restarts, review returns and queue rejections have limits; past them the task becomes a decision for you.
+- **Lost sessions:** a closed terminal gets one replacement in the same workspace; a silent agent is nudged first.
+- **No double starts:** launches carry an operation id stored before the call, so a retry finds the same agent.
+- **Numbered resources:** migrations or ADRs get their numbers in landing order.
+- **Stacked branches, holds and human gates.**
+- **Live config:** edits to `orchestra.toml` apply to a running `run`; a broken edit is logged and ignored.
+- **Simulator:** try your own policy and backlog with `orchestra sim --policy orchestra.toml --tasks tasks.toml`.
+
+## Support tiers
+
+| Tier | Setup | Expectation |
+|---|---|---|
+| **1: tried with real agents** | One machine, Orca with `omp` agents, one worker and one reviewer at a time | The path to start with |
+| **2: covered by tests only** | The Locktender hand-over from this version, several workers at once, other Orca agents | Expect rough edges |
+| **Not supported** | Workers on another machine | See the [backlog](docs/POST_SPIKE_BACKLOG.md) |
+
+Agents run with your user's rights. Orchestra does not sandbox them.
+
+## Documentation
+
+- Commented config: [`orchestra.example.toml`](orchestra.example.toml), also what `orchestra init` writes.
+- [Architecture](docs/rfc/0001-spike-architecture.md) and the [task state machine](docs/rfc/0002-task-state-machine.md).
+- [Invariants, proofs and the simulator](docs/rfc/0003-invariants-and-proofs.md).
+- [Runtime, git checks and the adapter protocol](docs/rfc/0004-runtime-store-and-adapters.md).
+- [Failure catalog](docs/rfc/0005-failure-catalog-mapping.md): which failure is handled where.
+- [Backlog](docs/POST_SPIKE_BACKLOG.md). Working on Orchestra itself: [AGENTS.md](AGENTS.md).
+
+The core (`crates/orchestra-core`) is a pure state machine; SQLite, git and adapters are a thin layer around it.
+
+## License
+
+Apache-2.0.
