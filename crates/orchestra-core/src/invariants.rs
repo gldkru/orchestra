@@ -67,6 +67,9 @@ fn task(s: &State, cfg: &Config, ix: TaskIx, t: &Task) -> Result<(), String> {
     if past_review && cfg.review.profile(t.spec.tier).is_some() && !t.review_passed {
         return Err("I3 past review without a pass".into());
     }
+    if t.phase == Enqueued && t.enqueued_head != t.head {
+        return Err("I3 enqueued head is not the reviewed one".into());
+    }
     // I4 Ordering.
     if matches!(t.phase, Running | Starting | Provisioning | Enqueued | Landed) && t.after.iter().any(|d| s.task(*d).phase != Landed) {
         return Err("I4 started before dependencies landed".into());
@@ -107,7 +110,7 @@ fn task(s: &State, cfg: &Config, ix: TaskIx, t: &Task) -> Result<(), String> {
     // I10 Every wait on a person is visible as an open decision.
     let open = |k: DecisionKind| s.decisions.iter().any(|d| d.open && d.task == Some(ix) && d.kind == k);
     let visible = match t.phase {
-        Escalated => open(DecisionKind::Escalation) || open(DecisionKind::BudgetExceeded),
+        Escalated => crate::flow::PARKING.into_iter().any(open),
         WaitingAnswer => open(DecisionKind::Question),
         AwaitingHuman => open(DecisionKind::HumanGate),
         _ => true,

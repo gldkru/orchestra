@@ -14,8 +14,9 @@ Status: spike implemented (2026-12-18)
   reviewer) in one pool, state `Starting | Busy | Idle`, with `since` and
   `nudged` for the watchdog.
 - **Decision**: an open question to the coordinator (`question`,
-  `escalation`, `budget_exceeded`, `human_gate`, `main_flake`, `leak`,
-  `queue_silent`). At most one open decision per (task, kind).
+  `escalation`, `budget_exceeded`, `cost_exceeded`, `landed_other`,
+  `human_gate`, `main_flake`, `leak`, `queue_silent`). At most one open
+  decision per (task, kind).
 - **Hold**: named, first-class stop of admission in a pool (or everywhere)
   and optionally of merge-queue admission.
 
@@ -45,7 +46,7 @@ Status: spike implemented (2026-12-18)
 
   any non-terminal --bound exceeded / block / budget / dependency cancelled--> Escalated
   Escalated --resolve retry--> back to the stage it left (fresh effort budget)
-  Escalated --resolve accept--> past the gate (budget, review block)
+  Escalated --resolve accept--> past the gate (budget, review block), or Landed (landed_other)
   any non-terminal --cancel--> Cancelled
 ```
 
@@ -54,14 +55,19 @@ Status: spike implemented (2026-12-18)
 
 ## 3. Done is a claim, not a fact
 
-A `done` report carries branch, head, base, diff size, evidence paths,
-lane ordinals, a dirty flag and a summary. The engine refuses it with a
-structured `fix_report` message when:
+A `done` report carries branch, head, base, diff size, changed files,
+evidence paths, lane ordinals, a dirty flag and a summary, and whether its
+patch is the one reported before (`same_patch`, set by git, RFC 0004 §2.3).
+The engine refuses it with a structured `fix_report` message when:
 
 - the workspace is dirty;
 - the head is missing or the branch is not the task's branch;
-- the tier requires evidence (`engine.evidence_tiers`) and none is attached
-  (mechanical rework such as a rebase or renumber is exempt).
+- the tier requires evidence (`engine.evidence_tiers`) and none is attached;
+- it changes a file that another live, unrelated task claims.
+
+The last two, and the budget below, do not apply to a patch that already
+passed review. Changed files outside the task's own claims that nobody else
+claims are allowed and shown in `status` and on the board.
 
 Refusals count against `max_report_fixes`. A valid report over
 `budget_lines * budget_overrun_pct` opens a `budget_exceeded` decision
@@ -70,15 +76,20 @@ instead of slipping through review.
 Only signals from the task's *current* session count: a `done`, `ask` or
 `verdict` from a replaced session is a stale note, never a transition.
 
-## 4. Review is bound to a head
+## 4. Approvals are bound to a patch
 
 The reviewer workspace is created at the reported head. A verdict may name
 the head it reviewed; a verdict for another head is stale. A `return`
 increments `returns` and sends the findings as rework; a `block` escalates.
-A `pass` for the current head approves. A later non-mechanical rework clears
-`review_passed`, so the next done goes back to review; mechanical rework
-(rebase, renumber, queue rejection, fix_report) keeps the pass and skips
-review.
+A `pass` for the current head approves.
+
+A review pass and a person's approval hold for the reported patch, whatever
+the reason for the rework. The next `done` keeps both if it names the same
+head or `same_patch` is set: a clean rebase, or a renumber that changed only
+the number. Any other `done` clears both, so a fix for failed checks or a
+resolved conflict is reviewed, and approved by a person, again. Findings
+(`return`) clear the pass at once. `approve` needs reported work to approve:
+it is refused while a worker is on the task.
 
 ## 5. Admission
 
@@ -132,12 +143,16 @@ when:
 `Enqueue` carries the head, recorded as `enqueued_head`. With
 `stop_worker_on_enqueue` the worker session stops at this point, not at
 approval: a stale base or ordinal discovered at enqueue is rework for the
-same idle session, never a restart. `landed` must name
-that head; `rejected` for another head is stale. A rejection dequeues
-enqueued stacked children (they would land on a base that is not going in),
-then sends `rebase` (conflict) or `rejected` (checks, other) as mechanical
-rework. A main-branch flake opens a `main_flake` decision and charges no
-task.
+same idle session, never a restart. `rejected` for another head is stale.
+`landed` for another head means that main holds a commit nobody approved:
+the task escalates with `landed_other` and does not count as landed until a
+person accepts it.
+
+A task that leaves the queue without landing (rejected, cancelled,
+escalated, requeued) takes every enqueued descendant of its stack with it:
+they would land on a base that is not going in. A rejection then sends
+`rebase` (conflict) or `rejected` (checks, other) as rework. A main-branch
+flake opens a `main_flake` decision and charges no task.
 
 ## 7. Watchdog (`tick`)
 
@@ -153,12 +168,29 @@ task.
 - An `Enqueued` task silent for `queue_silent_secs` opens a `queue_silent`
   decision.
 
+### 7.1 Cost
+
+`usage` reports what has been spent so far in a session's workspace, in
+cents. The highest value per workspace counts, so repeats and late reports do
+no harm, and a restarted worker catches up on what its predecessor spent
+last. When a task at work (`Running`, `InReview`) has spent more than
+`budget_cents` (task, else `engine.budget_cents`; 0 = no limit) since its last
+decision, its sessions stop and `cost_exceeded` opens. `accept` and `retry`
+both grant the same amount again and return to the stage it left.
+
+### 7.2 Counters
+
+The state counts seconds per phase for each task, and sessions, losses,
+returns, rejections, landings and cents per profile. `orchestra stats` reads
+them. They are part of the state, not computed from the log, which is never
+replayed (RFC 0004 §1.2).
+
 ## 8. Decisions and resolutions
 
 | Resolution | Effect |
 |---|---|
 | `retry [profile]` | Back to the stage the task left, all effort counters reset |
-| `accept` | Budget accepted (continue to review), or review block overridden |
+| `accept` | Budget accepted (continue to review), review block overridden, more money granted, or the other landed commit taken as the task's result |
 | `cancel` | Terminal; releases sessions, workspaces, lanes; dependents escalate |
 | `dismiss` | Informational decisions only (`main_flake`, `leak`, `queue_silent`) |
 

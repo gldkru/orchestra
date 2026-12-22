@@ -9,24 +9,22 @@ process (CLI calls from agents, `orchestra run`, the coordinator).
 
 | Table | Content |
 |---|---|
-| `events(seq, at, admit, json)` | Append-only log of *accepted* events with their timestamp; `admit` marks the last event of a batch, after which admission ran. |
-| `snapshot(seq, json)` | Latest serialized `State` and the log position it covers. |
+| `snapshot(seq, json)` | The current `State` and the last event it covers. |
+| `events(seq, at, admit, json)` | Append-only log of *accepted* events with their timestamp, for audit; `admit` marks the last event of a batch, after which admission ran. |
 | `outbox(id, op, task, json, status, attempts, next_at, lease_until, error)` | Every emitted effect, keyed by effect id. |
-| `meta(key, value)` | Policy fingerprint and the policy JSON it was taken from. |
+| `meta(key, value)` | Policy fingerprint, what `run` has already reported. |
 
 ### 1.1 One transaction per batch
 
 `submit(now, events)` runs inside `BEGIN IMMEDIATE`:
 
-1. refresh the cached state (snapshot + replay of anything newer, written
-   by another process);
+1. load the state again if another process has changed it;
 2. `apply` each event; refused commands are reported and not logged;
 3. `admit` once;
-4. append accepted events, insert effects into the outbox, write a snapshot
-   every `snapshot_every` events;
+4. append accepted events, insert effects into the outbox, write the state;
 5. commit.
 
-Events, their effects and the snapshot commit together or not at all.
+Events, their effects and the state commit together or not at all.
 There is no window in which an effect exists without the event that caused
 it, or the reverse. A crash at any point leaves the previous consistent
 state.
@@ -35,23 +33,23 @@ A batch with no accepted event is not logged: `apply` restores the clock
 on a refused command, and `admit` is idempotent at a fixpoint, so it emits
 nothing.
 
-### 1.2 Replay
+### 1.2 No replay
 
-Recovery = load snapshot, re-`apply` logged events in order with their
-logged timestamps, re-`admit` where marked. Effects re-derived during
-replay are discarded (they are already in the outbox). Determinism of the
-reducer (RFC 0003 §1) makes replay exact; the runtime test
-`effects_run_through_adapters_and_state_survives_reopen` checks
-`reopened.state() == before`.
+The log is never replayed. The rules that decided an event may have changed
+since, with the policy or with a new version of orchestra, and a replay would
+then decide it differently: a landed task could come back as an open one.
+Writing the state with every batch costs one serialization, which is nothing
+at the rate at which agents report. What a new version must keep readable is
+the serialized `State`: added fields need a serde default.
+
+Up to 0.1 the state was written every 256 events. A database with a log
+ahead of its state is refused, with the way to upgrade it.
 
 ### 1.3 Policy changes
 
-The log since the last snapshot must replay under the policy that produced
-it. `Store::open` compares the fingerprint (FNV-1a of the canonical policy
-JSON) with the recorded one. On change it replays under the *recorded*
-policy, snapshots, then records and continues under the new one. In-flight
-tasks follow the new policy from that instant; the CLI prints the change.
-No workflow versioning is needed because tasks carry data, not code.
+A changed policy (FNV-1a fingerprint of its JSON) applies to in-flight tasks
+from the next event on; the CLI prints the change. No workflow versioning is
+needed because tasks carry data, not code.
 
 ## 2. Outbox execution
 
@@ -113,7 +111,22 @@ report from their workspaces without knowing where the project is.
 `report done` is refused in the worker's own shell, before the engine sees
 it, if the workspace has uncommitted files, the head is unknown, is not the
 branch tip, or adds nothing to its base. The full head, base and diff size
-come from git, not from the report. `fetch` names a remote with branches of
+come from git, not from the report, and so do the changed files (checked
+against claims, RFC 0002 §3).
+
+A report after rework also learns whether its patch is the one reported
+before (`same_patch`): the diffs of both heads against their bases are
+equal without blob ids and line positions. A lane ordinal counts as equal to
+the one it replaces. Context lines count, so a rebase over a neighbouring
+change is a new patch. When in doubt the answer is no, and the work is
+reviewed again. Without `[repo]` it is always no.
+
+`check` is a quick command of the project (`["cargo", "check"]`). It runs in
+the worker's workspace and shell, on the reported commit, after the checks
+above. If it fails or changes files, the report is refused there: no reviewer
+starts for work that does not build, and no counter moves.
+
+`fetch` names a remote with branches of
 other machines; `publish` is where the merge queue reads branches: the
 approved commit is pushed there before `enqueue`. A queue branch that moved
 past it is left alone, for the queue to refuse.
@@ -164,6 +177,8 @@ change.
 | `orchestra adapter locktender` | enqueue, dequeue | `locktender enqueue/dequeue` locally or over ssh; ssh failure = transient. |
 | same, `sync` (a `[[polls]]` entry) | (ingress) | Ticket state → `landed`, `rejected` (§5.1). |
 | same, `plugin` | (ingress) | Locktender `flaky.main_flake` → `main_flake`; other events are ignored. |
+| `orchestra adapter omp sync` (a `[[polls]]` entry) | (ingress) | Session files of `omp` agents on this machine, subagents included: cost → `usage`; a session whose last answer is a 429 → `rate_limited`. |
+| `orchestra adapter host sync` (a `[[polls]]` entry) | (ingress) | Free memory, free disk and load of this Linux machine → `pressure` for `HOST_POOLS`, only when it changes. |
 
 Anything else (tmux + git worktree, a GitHub merge queue, Slack for
 `notify`) is another script with the same contract.

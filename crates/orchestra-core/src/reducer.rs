@@ -172,10 +172,13 @@ pub(crate) fn add_tasks(s: &mut State, cfg: &Config, specs: &[TaskSpec]) -> Resu
             enqueued_head: None,
             ordinals: BTreeMap::new(),
             resume: None,
-            mechanical: false,
             review_passed: false,
             human_approved: false,
+            outside_claims: vec![],
             budget_accepted: false,
+            spent: BTreeMap::new(),
+            cost_granted: 0,
+            time_in: BTreeMap::new(),
             escalated_from: None,
             landed_at: None,
         });
@@ -190,7 +193,7 @@ fn answer(s: &mut State, key: &str, text: &str) -> Result<(), String> {
         return Err(format!("task {key} has no open question"));
     }
     s.close_decisions(ix, &[DecisionKind::Question]);
-    flow::rework(s, ix, Message::Answer { text: text.to_string() }, true);
+    flow::rework(s, ix, Message::Answer { text: text.to_string() });
     Ok(())
 }
 
@@ -198,6 +201,10 @@ fn approve(s: &mut State, key: &str) -> Result<(), String> {
     let ix = live_task(s, key)?;
     if !s.task(ix).spec.human_gate {
         return Err(format!("task {key} has no human gate"));
+    }
+    let phase = s.task(ix).phase;
+    if !matches!(phase, Phase::ReviewQueued | Phase::InReview | Phase::Approved | Phase::AwaitingHuman) {
+        return Err(format!("task {key} is {phase:?}: there is no finished work to approve"));
     }
     s.task_mut(ix).human_approved = true;
     s.close_decisions(ix, &[DecisionKind::HumanGate]);

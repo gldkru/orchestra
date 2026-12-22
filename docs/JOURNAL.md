@@ -3,13 +3,16 @@
 ## Live Snapshot
 
 - Spike complete: `orchestra-core` (reducer, invariants I1–I10, simulator),
-  `orchestra-runtime` (SQLite WAL log + snapshots + outbox, subprocess
+  `orchestra-runtime` (SQLite: state, audit log, outbox; subprocess
   driver), `orchestra-cli` (`orchestra` commands, `run`, `sim`).
 - Local by design: `.orchestra/` in the project, `orchestra run` returns when
   somebody is needed, no daemon. Adapters ship in the binary: Orca (sessions
-  on this machine), Locktender (merge queue).
-- Tests: analytic 6, protocol 18, stochastic 4, golden 3, runtime 5,
-  locktender adapter 5, run and Orca adapter 10.
+  on this machine), Locktender (merge queue), `omp` (cost, rate limits),
+  `host` (pressure).
+- A review pass and a human approval hold for a patch, not for a task
+  (RFC 0002 §4); git decides whether a patch is the same (RFC 0004 §2.3).
+- Tests: analytic 6, protocol 24, stochastic 4, golden 3, runtime 6,
+  locktender adapter 5, run and other adapters 16.
 - Engine speed (`sim --bench`, loaded 16-core host): 65k events/s at 100
   tasks, 12k at 1000, 25k on a 2000-task DAG.
 - Next: real backlogs with more than one worker at a time.
@@ -25,3 +28,5 @@
 - 2026-12-22: help text for `cancel` and `release`; backlog renumbered 1-7; protocol test count 18.
 - 2026-12-22: README rewritten for users; repository on GitHub (private).
 - 2026-12-22: Orca launches keep their operation id and prompt after success, so a crash before the handle is recorded cannot start a second agent; CI.
+- 2026-12-22: approvals end with the patch (queue fixes were landing unreviewed), answers no longer waive evidence and budget, a stack leaves the queue whole, another landed commit is a decision; claims checked against changed files; `[repo] check`, `budget_cents`, `orchestra stats`, `omp` and `host` polls. Golden `chaos` re-blessed: rejected work is reviewed again, two new faults (`p_new_patch`, `p_over_cost`). Not seen yet: a real 429 in an omp session file.
+- 2026-12-22: 0.2.0: the state is written with every batch and the log is never replayed; replay under changed rules had turned a landed task into an open one. A 0.1 database needs one step with the old binary (RFC 0004 §1.2).

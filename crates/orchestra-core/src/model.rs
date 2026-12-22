@@ -41,6 +41,9 @@ pub struct TaskSpec {
     /// Product-line budget; 0 = unbounded.
     #[serde(default)]
     pub budget_lines: u32,
+    /// Cost budget in cents; 0 = `engine.budget_cents`.
+    #[serde(default)]
+    pub budget_cents: u32,
     /// Exclusive path/module claims. Overlap = equal or path-prefix.
     #[serde(default)]
     pub claims: Vec<String>,
@@ -124,13 +127,6 @@ pub enum Message {
     Resume { reason: String },
 }
 
-impl Message {
-    /// Mechanical rework skips re-review; findings rework does not.
-    pub fn is_mechanical(&self) -> bool {
-        !matches!(self, Message::Return { .. })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub spec: TaskSpec,
@@ -163,11 +159,22 @@ pub struct Task {
     pub ordinals: BTreeMap<String, u32>,
     /// Message for the next session start or the current session.
     pub resume: Option<Message>,
-    /// The rework in progress skips review when mechanical.
-    pub mechanical: bool,
+    /// Both hold for the patch at `head`; a different patch clears them.
     pub review_passed: bool,
     pub human_approved: bool,
+    /// Changed files outside `spec.claims`.
+    #[serde(default)]
+    pub outside_claims: Vec<String>,
     pub budget_accepted: bool,
+    /// Cents spent per workspace.
+    #[serde(default)]
+    pub spent: BTreeMap<String, u32>,
+    /// `cost()` at the last decision: the budget counts from here.
+    #[serde(default)]
+    pub cost_granted: u32,
+    /// Seconds in each phase left so far.
+    #[serde(default)]
+    pub time_in: BTreeMap<Phase, Ts>,
     pub escalated_from: Option<Phase>,
     pub landed_at: Option<Ts>,
 }
@@ -177,6 +184,31 @@ impl Task {
     pub fn holds_claims(&self) -> bool {
         !self.phase.is_terminal() && (self.phase != Phase::Queued || self.workspace.is_some())
     }
+
+    pub fn cost(&self) -> u32 {
+        self.spent.values().sum()
+    }
+
+    /// Where `role` works.
+    pub fn workspace_of(&self, role: Role) -> Option<&String> {
+        match role {
+            Role::Worker => self.workspace.as_ref(),
+            Role::Reviewer => self.review_workspace.as_ref(),
+        }
+    }
+}
+
+/// What came of the work given to one profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub sessions: u32,
+    /// Sessions that failed to start, exited or stalled.
+    pub lost: u32,
+    /// Review returns and queue rejections of its work.
+    pub returned: u32,
+    pub rejected: u32,
+    pub landed: u32,
+    pub cents: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +245,9 @@ pub enum DecisionKind {
     Question,
     Escalation,
     BudgetExceeded,
+    CostExceeded,
+    /// The queue landed a commit other than the approved one.
+    LandedOther,
     HumanGate,
     MainFlake,
     Leak,

@@ -3,7 +3,8 @@
 use crate::event::{Effect, Event, Rejection, Report, Verdict};
 use crate::model::*;
 use crate::reducer::stop_session;
-use crate::state::{Pending, State};
+use crate::schedule::related;
+use crate::state::{Pending, State, claims_overlap};
 use crate::Config;
 
 pub(crate) fn signal(s: &mut State, cfg: &Config, ev: &Event, notes: &mut Vec<String>) {
@@ -57,6 +58,10 @@ pub(crate) fn signal(s: &mut State, cfg: &Config, ev: &Event, notes: &mut Vec<St
             let e = s.cooldown.entry(provider.clone()).or_default();
             *e = (*e).max(*until);
         }
+        Event::Usage { session, cents } => match s.sessions.get(session).map(|x| (x.task, x.role)) {
+            Some((ix, role)) => on_usage(s, cfg, ix, role, *session, *cents),
+            None => notes.push(format!("usage of unknown session {session}")),
+        },
         Event::Pressure { pool, high } => {
             if *high {
                 s.pressure.insert(pool.clone());
@@ -66,10 +71,14 @@ pub(crate) fn signal(s: &mut State, cfg: &Config, ev: &Event, notes: &mut Vec<St
         }
         Event::Landed { branch, head, .. } => match s.branch_ix(branch).filter(|ix| s.task(*ix).phase == Phase::Enqueued) {
             Some(ix) => {
-                if s.task(ix).enqueued_head.as_deref() != Some(head) {
-                    notes.push(format!("{branch} landed {head}, enqueued {:?}", s.task(ix).enqueued_head));
+                let approved = s.task(ix).enqueued_head.clone().unwrap_or_default();
+                if approved == *head {
+                    land(s, ix);
+                } else {
+                    // Out of the queue already: nothing to dequeue.
+                    s.task_mut(ix).enqueued_head = None;
+                    escalate(s, ix, DecisionKind::LandedOther, format!("{branch} landed at {head}, approved was {approved}"));
                 }
-                land(s, ix);
             }
             None => notes.push(format!("landing of unknown or idle branch {branch}")),
         },
@@ -84,6 +93,27 @@ pub(crate) fn signal(s: &mut State, cfg: &Config, ev: &Event, notes: &mut Vec<St
             s.decide(None, DecisionKind::MainFlake, test.clone());
         }
         _ => unreachable!("commands and ticks are handled by step"),
+    }
+}
+
+/// Count new spending; past the budget, work in progress stops and waits.
+fn on_usage(s: &mut State, cfg: &Config, ix: TaskIx, role: Role, session: SessionId, cents: u32) {
+    let t = s.task_mut(ix);
+    let Some(workspace) = t.workspace_of(role).cloned() else { return };
+    let known = t.spent.entry(workspace).or_default();
+    let new = cents.saturating_sub(*known);
+    if new == 0 {
+        return;
+    }
+    *known = cents;
+    let budget = if t.spec.budget_cents > 0 { t.spec.budget_cents } else { cfg.engine.budget_cents };
+    let spent = t.cost() - t.cost_granted;
+    let working = matches!(t.phase, Phase::Running | Phase::InReview);
+    let profile = s.sessions[&session].profile.clone();
+    s.tally(&profile).cents += new;
+    if working && budget > 0 && spent > budget {
+        let text = format!("spent ${}.{:02}, budget ${}.{:02}", spent / 100, spent % 100, budget / 100, budget % 100);
+        escalate(s, ix, DecisionKind::CostExceeded, text);
     }
 }
 
@@ -177,6 +207,7 @@ fn effect_failed(s: &mut State, cfg: &Config, effect: EffectId, error: &str, not
             lost_worker(s, cfg, task, &format!("message failed: {error}"));
         }
         Pending::Enqueue { task } if s.task(task).phase == Phase::Enqueued => {
+            s.task_mut(task).enqueued_head = None;
             escalate(s, task, DecisionKind::Escalation, format!("enqueue failed: {error}"));
         }
         Pending::Stop { session } => {
@@ -191,7 +222,9 @@ fn effect_failed(s: &mut State, cfg: &Config, effect: EffectId, error: &str, not
 
 fn on_done(s: &mut State, cfg: &Config, ix: TaskIx, session: SessionId, r: &Report) {
     let t = s.task(ix);
-    let needs_evidence = !t.mechanical && cfg.engine.evidence_tiers.contains(&t.spec.tier);
+    let same = r.same_patch || t.head.as_ref() == Some(&r.head);
+    let reviewed = same && t.review_passed;
+    let needs_evidence = !reviewed && cfg.engine.evidence_tiers.contains(&t.spec.tier);
     let problem = if r.dirty {
         Some("workspace has uncommitted changes; commit everything".to_string())
     } else if r.head.is_empty() {
@@ -200,18 +233,20 @@ fn on_done(s: &mut State, cfg: &Config, ix: TaskIx, session: SessionId, r: &Repo
         Some(format!("report names branch {}, task branch is {}", r.branch, t.branch))
     } else if needs_evidence && r.evidence.is_empty() {
         Some("attach evidence for each acceptance scenario".to_string())
-    } else {
+    } else if reviewed {
         None
+    } else {
+        foreign_file(s, ix, &r.files).map(|(file, owner)| format!("{file} is claimed by task {owner}, which is in progress; undo your change to it"))
     };
     if let Some(problem) = problem {
         idle(s, session);
         let t = s.task_mut(ix);
         t.report_fixes += 1;
-        let (fixes, mechanical) = (t.report_fixes, t.mechanical);
+        let fixes = t.report_fixes;
         if fixes > cfg.engine.max_report_fixes {
             escalate(s, ix, DecisionKind::Escalation, format!("report refused {fixes} times: {problem}"));
         } else {
-            rework(s, ix, Message::FixReport { problem }, mechanical);
+            rework(s, ix, Message::FixReport { problem });
         }
         return;
     }
@@ -222,22 +257,37 @@ fn on_done(s: &mut State, cfg: &Config, ix: TaskIx, session: SessionId, r: &Repo
     t.ordinals = r.ordinals.clone();
     t.resume = None;
     t.report_fixes = 0;
-    let mechanical = std::mem::take(&mut t.mechanical);
+    t.review_passed &= same;
+    t.human_approved &= same;
+    t.outside_claims = match t.spec.claims.as_slice() {
+        [] => vec![],
+        claims => r.files.iter().filter(|f| !claims.iter().any(|c| claims_overlap(c, f))).cloned().collect(),
+    };
     let budget = t.spec.budget_lines as u64 * cfg.engine.budget_overrun_pct as u64 / 100;
-    if !mechanical && !t.budget_accepted && budget > 0 && r.diff_lines as u64 > budget {
+    if !reviewed && !t.budget_accepted && budget > 0 && r.diff_lines as u64 > budget {
         let text = format!("diff {} lines exceeds budget {} x{}%", r.diff_lines, t.spec.budget_lines, cfg.engine.budget_overrun_pct);
         escalate(s, ix, DecisionKind::BudgetExceeded, text);
         return;
     }
-    after_done(s, cfg, ix, mechanical);
+    after_done(s, cfg, ix);
 }
 
-fn after_done(s: &mut State, cfg: &Config, ix: TaskIx, mechanical: bool) {
+/// A changed file that another live task claims, with that task's key.
+fn foreign_file<'a>(s: &'a State, ix: TaskIx, files: &'a [String]) -> Option<(&'a str, &'a str)> {
+    if files.is_empty() {
+        return None;
+    }
+    s.tasks.iter().enumerate().filter(|(o, t)| *o as TaskIx != ix && t.holds_claims() && !t.spec.claims.is_empty()).find_map(|(o, t)| {
+        let file = files.iter().find(|f| t.spec.claims.iter().any(|c| claims_overlap(c, f)))?;
+        (!related(s, ix, o as TaskIx)).then_some((file.as_str(), t.spec.key.as_str()))
+    })
+}
+
+fn after_done(s: &mut State, cfg: &Config, ix: TaskIx) {
     let t = s.task_mut(ix);
-    if mechanical && t.review_passed {
+    if t.review_passed {
         approved(s, ix);
     } else if cfg.review.profile(t.spec.tier).is_some() {
-        t.review_passed = false;
         t.review_attempt = 0;
         s.set_phase(ix, Phase::ReviewQueued);
     } else {
@@ -263,13 +313,15 @@ fn on_verdict(s: &mut State, cfg: &Config, ix: TaskIx, v: &Verdict) {
             approved(s, ix);
         }
         Verdict::Return { findings } => {
+            let profile = s.task(ix).profile.clone();
+            s.tally(&profile).returned += 1;
             let t = s.task_mut(ix);
             t.returns += 1;
             if t.returns > cfg.engine.max_returns {
                 let text = format!("review returned {} times: {findings}", t.returns);
                 escalate(s, ix, DecisionKind::Escalation, text);
             } else {
-                rework(s, ix, Message::Return { findings: findings.clone() }, false);
+                rework(s, ix, Message::Return { findings: findings.clone() });
             }
         }
         Verdict::Block { reason } => escalate(s, ix, DecisionKind::Escalation, format!("review blocked: {reason}")),
@@ -284,13 +336,9 @@ fn remove_review_workspace(s: &mut State, ix: TaskIx) {
 }
 
 fn on_rejected(s: &mut State, cfg: &Config, ix: TaskIx, reason: &Rejection) {
-    for c in s.children(ix).to_vec() {
-        if s.task(c).phase == Phase::Enqueued {
-            let (task, branch) = (s.task(c).spec.key.clone(), s.task(c).branch.clone());
-            s.emit(Effect::Dequeue { task, branch }, Pending::Fire);
-            s.set_phase(c, Phase::Approved);
-        }
-    }
+    dequeue_children(s, ix);
+    let profile = s.task(ix).profile.clone();
+    s.tally(&profile).rejected += 1;
     let t = s.task_mut(ix);
     t.rejections += 1;
     t.enqueued_head = None;
@@ -304,11 +352,35 @@ fn on_rejected(s: &mut State, cfg: &Config, ix: TaskIx, reason: &Rejection) {
         Rejection::Checks { log } => Message::Rejected { reason: log.clone() },
         Rejection::Other { reason } => Message::Rejected { reason: reason.clone() },
     };
-    rework(s, ix, msg, true);
+    rework(s, ix, msg);
+}
+
+/// Take a task out of the merge queue, and with it everything stacked on it.
+fn dequeue(s: &mut State, ix: TaskIx) {
+    if s.task(ix).phase != Phase::Enqueued {
+        return;
+    }
+    dequeue_children(s, ix);
+    // Empty once the queue itself has let go of the branch.
+    if s.task_mut(ix).enqueued_head.take().is_some() {
+        let (task, branch) = (s.task(ix).spec.key.clone(), s.task(ix).branch.clone());
+        s.emit(Effect::Dequeue { task, branch }, Pending::Fire);
+    }
+    s.set_phase(ix, Phase::Approved);
+}
+
+/// A child is enqueued only while its parent is, so an unqueued child ends
+/// the walk.
+fn dequeue_children(s: &mut State, ix: TaskIx) {
+    for c in s.children(ix).to_vec() {
+        dequeue(s, c);
+    }
 }
 
 fn land(s: &mut State, ix: TaskIx) {
     s.set_phase(ix, Phase::Landed);
+    let profile = s.task(ix).profile.clone();
+    s.tally(&profile).landed += 1;
     let now = s.now;
     let t = s.task_mut(ix);
     t.landed_at = Some(now);
@@ -320,7 +392,8 @@ fn land(s: &mut State, ix: TaskIx) {
     }
     s.release_lanes(ix);
     release(s, ix);
-    s.close_decisions(ix, &[DecisionKind::QueueSilent, DecisionKind::Escalation]);
+    s.close_decisions(ix, &[DecisionKind::QueueSilent]);
+    s.close_decisions(ix, &PARKING);
 }
 
 /// Stop sessions and remove workspaces of a task leaving the pipeline.
@@ -338,10 +411,7 @@ fn release(s: &mut State, ix: TaskIx) {
 }
 
 pub(crate) fn cancel(s: &mut State, ix: TaskIx, why: &str) {
-    if s.task(ix).phase == Phase::Enqueued {
-        let (task, branch) = (s.task(ix).spec.key.clone(), s.task(ix).branch.clone());
-        s.emit(Effect::Dequeue { task, branch }, Pending::Fire);
-    }
+    dequeue(s, ix);
     s.set_phase(ix, Phase::Cancelled);
     s.release_lanes(ix);
     release(s, ix);
@@ -363,10 +433,9 @@ pub(crate) fn cancel(s: &mut State, ix: TaskIx, why: &str) {
 /// Queue rework for admission. Waking an idle worker takes an active slot
 /// like a fresh start does, so delivery happens in `schedule::admit`: to
 /// the idle session if it is still there, else to a restarted one.
-pub(crate) fn rework(s: &mut State, ix: TaskIx, msg: Message, mechanical: bool) {
+pub(crate) fn rework(s: &mut State, ix: TaskIx, msg: Message) {
     let t = s.task_mut(ix);
-    t.mechanical = mechanical;
-    if !mechanical {
+    if matches!(msg, Message::Return { .. }) {
         t.review_passed = false;
     }
     t.resume = Some(msg);
@@ -381,6 +450,7 @@ pub(crate) fn rework(s: &mut State, ix: TaskIx, msg: Message, mechanical: bool) 
 
 pub(crate) fn lost_worker(s: &mut State, cfg: &Config, ix: TaskIx, reason: &str) {
     if let Some(w) = s.task_mut(ix).worker.take() {
+        count_lost(s, w);
         stop_session(s, w);
     }
     let t = s.task_mut(ix);
@@ -404,8 +474,14 @@ pub(crate) fn lost_worker(s: &mut State, cfg: &Config, ix: TaskIx, reason: &str)
     }
 }
 
+fn count_lost(s: &mut State, session: SessionId) {
+    let profile = s.sessions[&session].profile.clone();
+    s.tally(&profile).lost += 1;
+}
+
 pub(crate) fn lost_reviewer(s: &mut State, cfg: &Config, ix: TaskIx, reason: &str) {
     if let Some(r) = s.task_mut(ix).reviewer.take() {
+        count_lost(s, r);
         stop_session(s, r);
     }
     let t = s.task_mut(ix);
@@ -418,6 +494,10 @@ pub(crate) fn lost_reviewer(s: &mut State, cfg: &Config, ix: TaskIx, reason: &st
     }
 }
 
+/// Decisions that keep a task `Escalated`.
+pub(crate) const PARKING: [DecisionKind; 4] =
+    [DecisionKind::Escalation, DecisionKind::BudgetExceeded, DecisionKind::CostExceeded, DecisionKind::LandedOther];
+
 /// Park the task for a coordinator decision. Sessions stop (they hold RAM
 /// while a human thinks); the workspace and claims stay.
 pub(crate) fn escalate(s: &mut State, ix: TaskIx, kind: DecisionKind, text: String) {
@@ -426,6 +506,7 @@ pub(crate) fn escalate(s: &mut State, ix: TaskIx, kind: DecisionKind, text: Stri
     if t.phase != Phase::Escalated {
         t.escalated_from = Some(t.phase);
     }
+    dequeue(s, ix);
     for id in sessions.into_iter().flatten() {
         stop_session(s, id);
     }
@@ -452,11 +533,10 @@ pub(crate) fn retry(s: &mut State, ix: TaskIx, profile: Option<String>, kind: De
                 t.resume.take().unwrap_or(Message::Resume { reason: "retry after escalation".into() })
             };
             t.resume = Some(msg);
-            t.mechanical = kind != DecisionKind::BudgetExceeded && t.review_passed;
             s.set_phase(ix, Phase::Queued);
         }
     }
-    s.close_decisions(ix, &[DecisionKind::Escalation, DecisionKind::BudgetExceeded]);
+    s.close_decisions(ix, &PARKING);
 }
 
 /// A decision grants a fresh effort budget: I6 bounds effort between two
@@ -467,6 +547,7 @@ fn fresh_budget(t: &mut Task) {
     t.returns = 0;
     t.rejections = 0;
     t.review_attempt = 0;
+    t.cost_granted = t.cost();
 }
 
 /// The coordinator turns an escalation into findings for the worker (e.g.
@@ -489,8 +570,8 @@ pub(crate) fn send_back(s: &mut State, cfg: &Config, ix: TaskIx, findings: &str,
     if let Some((w, from)) = left {
         s.decide(Some(ix), DecisionKind::Leak, format!("workspace {w} left on pool {from}: remove it when its host is reachable"));
     }
-    rework(s, ix, Message::Return { findings: findings.to_string() }, false);
-    s.close_decisions(ix, &[DecisionKind::Escalation, DecisionKind::BudgetExceeded]);
+    rework(s, ix, Message::Return { findings: findings.to_string() });
+    s.close_decisions(ix, &PARKING);
 }
 
 pub(crate) fn accept(s: &mut State, cfg: &Config, ix: TaskIx, kind: DecisionKind) -> Result<(), String> {
@@ -499,8 +580,10 @@ pub(crate) fn accept(s: &mut State, cfg: &Config, ix: TaskIx, kind: DecisionKind
         (DecisionKind::BudgetExceeded, _) => {
             s.task_mut(ix).budget_accepted = true;
             s.task_mut(ix).escalated_from = None;
-            after_done(s, cfg, ix, false);
+            after_done(s, cfg, ix);
         }
+        (DecisionKind::CostExceeded, _) => retry(s, ix, None, kind),
+        (DecisionKind::LandedOther, _) => land(s, ix),
         (DecisionKind::Escalation, Some(Phase::InReview)) => {
             s.task_mut(ix).review_passed = true;
             s.task_mut(ix).escalated_from = None;
@@ -512,10 +595,7 @@ pub(crate) fn accept(s: &mut State, cfg: &Config, ix: TaskIx, kind: DecisionKind
     Ok(())
 }
 
+/// Out of the queue; `progress` enqueues it again.
 pub(crate) fn requeue(s: &mut State, ix: TaskIx) {
-    if s.task(ix).phase == Phase::Enqueued {
-        let (task, branch) = (s.task(ix).spec.key.clone(), s.task(ix).branch.clone());
-        s.emit(Effect::Dequeue { task, branch }, Pending::Fire);
-        s.set_phase(ix, Phase::Approved);
-    }
+    dequeue(s, ix);
 }

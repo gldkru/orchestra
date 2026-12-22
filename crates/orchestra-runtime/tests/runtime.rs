@@ -30,7 +30,7 @@ fn handles(all: bool) -> String {
 
 fn open(dir: &Path, extra: &str) -> (FileConfig, Store) {
     let fc = FileConfig::parse(&format!("{POLICY}\n{extra}"), &dir.join("orchestra.toml")).unwrap();
-    let store = Store::open(&dir.join("o.db"), fc.engine.clone(), 2).unwrap();
+    let store = Store::open(&dir.join("o.db"), fc.engine.clone()).unwrap();
     (fc, store)
 }
 
@@ -47,7 +47,7 @@ fn effects_run_through_adapters_and_state_survives_reopen() {
     let before = store.state().clone();
     drop(store);
     let (_, reopened) = open(dir.path(), &handles(true));
-    assert_eq!(reopened.state(), &before, "snapshot + replay reproduce the state");
+    assert_eq!(reopened.state(), &before);
     assert!(reopened.outbox(false).unwrap().is_empty(), "every effect settled");
 }
 
@@ -84,14 +84,34 @@ fn ops_without_adapters_wait_for_manual_ack() {
     assert_eq!(store.state().tasks[0].phase, Phase::Starting);
 }
 
+/// An engine with other rules must not decide logged events again.
 #[test]
-fn policy_change_snapshots_under_the_old_policy() {
+fn the_log_is_never_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut a) = open(dir.path(), "");
+    let (_, mut b) = open(dir.path(), "");
+    a.submit(1, &[Event::AddTasks { tasks: vec![task("a", Tier::S)] }]).unwrap();
+    // What the log says is no longer what happened.
+    let db = rusqlite::Connection::open(dir.path().join("o.db")).unwrap();
+    db.execute("UPDATE events SET json = '{}'", []).unwrap();
+    b.submit(2, &[Event::AddTasks { tasks: vec![task("b", Tier::S)] }]).unwrap();
+    assert_eq!(b.state().tasks.len(), 2, "another process sees the change");
+    drop((a, b));
+    assert_eq!(open(dir.path(), "").1.state().tasks.len(), 2);
+
+    // Up to 0.1 the state could lag behind the log.
+    db.execute("DELETE FROM snapshot", []).unwrap();
+    let fc = FileConfig::parse(POLICY, &dir.path().join("orchestra.toml")).unwrap();
+    assert!(Store::open(&dir.path().join("o.db"), fc.engine).err().unwrap().to_string().contains("before 0.2"));
+}
+
+#[test]
+fn a_policy_change_keeps_the_state() {
     let dir = tempfile::tempdir().unwrap();
     let (_, mut store) = open(dir.path(), "");
     store.submit(1, &[Event::AddTasks { tasks: vec![task("a", Tier::S), task("b", Tier::S), task("c", Tier::S)] }]).unwrap();
     let before = store.state().clone();
     drop(store);
-    // Shrink the pool: replaying the old log under it would admit fewer.
     let (_, store) = open(dir.path(), "[engine]\nstall_secs = 60\n");
     assert!(store.policy_change.is_some());
     assert_eq!(store.state(), &before);

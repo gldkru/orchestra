@@ -1,4 +1,4 @@
-//! Orchestra runtime: durable state (SQLite event log + snapshots), the
+//! Orchestra runtime: durable state (SQLite: state and event log), the
 //! transactional effect outbox, and subprocess adapters. All decisions stay
 //! in `orchestra-core`; this crate only persists and delivers.
 

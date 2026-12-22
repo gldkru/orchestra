@@ -78,7 +78,7 @@ One JSON object per event, tagged by `type` (snake_case). Two kinds:
   before any mutation and refused with an error message; a refused command
   leaves no trace.
 - **Signals** (`effect_ok`, `effect_failed`, `done`, `ask`, `heartbeat`,
-  `exited`, `verdict`, `rate_limited`, `pressure`, `landed`, `rejected`,
+  `exited`, `verdict`, `rate_limited`, `usage`, `pressure`, `landed`, `rejected`,
   `main_flake`, `tick`) come from adapters and agents. They are never
   refused: duplicate, stale or misaddressed signals become audit notes.
   This makes every ingress path at-least-once safe.
@@ -115,16 +115,16 @@ parsing text.
 profile per tier), `lanes` (serialized resources, optional ordinals),
 `brief` (shared rule files referenced by path).
 
-Unknown keys are errors. Policy can change at any time: the store replays
-the log under the policy that produced it, snapshots, then switches (RFC 0004).
+Unknown keys are errors. Policy can change at any time and applies from the
+next event on (RFC 0004 §1.3).
 
 ## 6. Why a pure reducer
 
 `step(&mut State, &Config, now, &Event) -> Result<Outcome>` reads no clock and
 performs no I/O. Consequences used throughout:
 
-1. **Replay**: state = fold of the event log; recovery after a crash or a
-   lost coordinator context is a read, not a reconstruction.
+1. **Recovery**: the state is one value, stored with every batch; after a
+   crash or a lost coordinator context it is a read, not a reconstruction.
 2. **Simulation**: the same reducer runs against a seeded fake world at
    ~10⁴–10⁵ events/s, so policy changes are tried on months of synthetic
    load before they touch agents (RFC 0003).

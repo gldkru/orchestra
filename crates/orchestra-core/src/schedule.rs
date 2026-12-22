@@ -241,6 +241,7 @@ fn new_session(s: &mut State, cfg: &Config, ix: TaskIx, role: Role, profile: &st
         nudged: false,
     };
     s.sessions.insert(id, session);
+    s.tally(profile).sessions += 1;
     id
 }
 
@@ -306,7 +307,7 @@ pub(crate) fn start_session(s: &mut State, cfg: &Config, ix: TaskIx, id: Session
 fn try_enqueue(s: &mut State, cfg: &Config, ix: TaskIx) {
     let t = s.task(ix);
     if t.spec.human_gate && !t.human_approved {
-        let text = format!("approve {} for the merge queue", t.spec.key);
+        let text = format!("approve {} at {} for the merge queue", t.spec.key, t.head.as_deref().unwrap_or_default());
         s.set_phase(ix, Phase::AwaitingHuman);
         s.decide(Some(ix), DecisionKind::HumanGate, text);
         return;
@@ -318,7 +319,7 @@ fn try_enqueue(s: &mut State, cfg: &Config, ix: TaskIx) {
         }
         if parent.head.is_some() && t.base != parent.head {
             let onto = parent.branch.clone();
-            rework(s, ix, Message::Rebase { onto, reason: "parent head changed".into() }, true);
+            rework(s, ix, Message::Rebase { onto, reason: "parent head changed".into() });
             return;
         }
     }
@@ -340,7 +341,7 @@ fn try_enqueue(s: &mut State, cfg: &Config, ix: TaskIx) {
     }
     let t = s.task(ix);
     if let Some((lane, next)) = ordinal_lanes.into_iter().find(|(l, n)| t.ordinals.get(l) != Some(n)) {
-        rework(s, ix, Message::Renumber { lane, to: next }, true);
+        rework(s, ix, Message::Renumber { lane, to: next });
         return;
     }
     let priority = t.spec.priority.clone().unwrap_or_else(|| cfg.default_priority().to_string());

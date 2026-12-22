@@ -34,6 +34,7 @@ pub fn task(key: impl Into<String>, tier: Tier) -> TaskSpec {
         kind: String::new(),
         priority: None,
         budget_lines: 400,
+        budget_cents: 0,
         claims: vec![],
         lanes: vec![],
         after: vec![],
@@ -62,6 +63,7 @@ pub fn chaos(seed: u64, n: usize) -> Scenario {
     let mut cfg = config(4, 8, 2, &[Tier::M, Tier::L]);
     // Healthy simulated workers send no heartbeats; work takes up to 1.5 h.
     cfg.engine.stall_secs = 7200;
+    cfg.engine.budget_cents = 500;
     cfg.lanes.push(LaneConfig { name: "migration".into(), max_enqueued: 1, next: Some(1) });
     cfg.providers.push(ProviderConfig { name: "a".into(), max_active: 3 });
     cfg.profiles.push(ProfileConfig { name: "w2".into(), pool: "work".into(), provider: "c".into(), escalate_to: None });
@@ -98,6 +100,8 @@ pub fn chaos(seed: u64, n: usize) -> Scenario {
         p_block: 30,
         p_conflict: 100,
         p_checks: 80,
+        p_new_patch: 300,
+        p_over_cost: 30,
         p_effect_fail: 20,
         p_rate_limit: 20,
         p_idle_exit: 200,

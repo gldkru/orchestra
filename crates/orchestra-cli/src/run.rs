@@ -121,6 +121,8 @@ fn hand_over(store: &Store) -> Result<bool> {
             DecisionKind::HumanGate => format!("a person decides: orchestra approve {task}"),
             DecisionKind::Escalation => format!("orchestra resolve {} retry [--profile P] | return --findings \"<text>\" | accept | cancel", d.id),
             DecisionKind::BudgetExceeded => format!("orchestra resolve {} accept | retry | cancel", d.id),
+            DecisionKind::CostExceeded => format!("orchestra resolve {} accept (grant the budget again) | return --findings \"<text>\" | cancel", d.id),
+            DecisionKind::LandedOther => format!("look at what landed, then orchestra resolve {} accept (it counts as this task) | retry (enqueue the approved commit) | cancel", d.id),
             DecisionKind::MainFlake | DecisionKind::Leak | DecisionKind::QueueSilent => format!("fix it, then orchestra resolve {} dismiss", d.id),
         };
         println!("decision {} {:?} {task}: {}\n  -> {how}", d.id, d.kind, d.text);

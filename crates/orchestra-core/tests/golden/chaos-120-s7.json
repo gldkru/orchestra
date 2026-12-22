@@ -2,26 +2,27 @@
   "tasks": 120,
   "landed": 120,
   "cancelled": 0,
-  "makespan": 258689,
-  "lead_mean": 115751,
-  "lead_p50": 112667,
-  "lead_p95": 223833,
-  "lead_max": 258689,
-  "events": 6132,
-  "effects": 1290,
-  "worker_starts": 176,
-  "review_starts": 129,
-  "restarts": 27,
-  "nudges": 11,
-  "returns": 24,
-  "rejections": 19,
+  "makespan": 228569,
+  "lead_mean": 105491,
+  "lead_p50": 98749,
+  "lead_p95": 209293,
+  "lead_max": 228569,
+  "events": 5698,
+  "effects": 1332,
+  "worker_starts": 186,
+  "review_starts": 126,
+  "restarts": 23,
+  "nudges": 10,
+  "returns": 21,
+  "rejections": 24,
   "renumbers": 3,
   "decisions": {
-    "BudgetExceeded": 5,
-    "Escalation": 15,
-    "HumanGate": 5,
-    "MainFlake": 6,
-    "Question": 11
+    "BudgetExceeded": 6,
+    "CostExceeded": 9,
+    "Escalation": 7,
+    "HumanGate": 7,
+    "MainFlake": 1,
+    "Question": 25
   },
   "peak_active": {
     "review": 2,
@@ -29,10 +30,10 @@
   },
   "peak_sessions": {
     "review": 2,
-    "work": 6
+    "work": 8
   },
-  "active_secs": 838280,
-  "idle_secs": 125075,
+  "active_secs": 775171,
+  "idle_secs": 149034,
   "lane_ordinals": {
     "migration": [
       1,
@@ -55,6 +56,6 @@
       18
     ]
   },
-  "notes": 42,
-  "trace": "7c5da373fcae58b4"
+  "notes": 43,
+  "trace": "63dd5090ed28b8d5"
 }

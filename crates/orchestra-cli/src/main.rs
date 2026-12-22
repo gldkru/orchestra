@@ -41,6 +41,8 @@ enum Cmd {
     Adopt { file: PathBuf },
     /// Tasks, sessions, open decisions.
     Status,
+    /// Where time and money went: phases, waiting for people, profiles.
+    Stats,
     /// Markdown board (to stdout, or `--out`).
     Board {
         #[arg(long)]
@@ -114,7 +116,8 @@ enum Cmd {
         #[arg(long)]
         once: bool,
     },
-    /// Run an adapter that ships with orchestra (`orca`, `locktender`).
+    /// Run an adapter that ships with orchestra (`orca`, `locktender`, `omp`,
+    /// `host`).
     Adapter { name: String, args: Vec<String> },
     /// Deterministic simulation (see `orchestra sim --help`).
     Sim(sim::SimArgs),
@@ -161,8 +164,11 @@ enum QueueSignal {
     Landed {
         #[arg(long)]
         branch: String,
+        /// The branch commit that went in, not the merge commit. Another one
+        /// than was approved opens a decision.
         #[arg(long)]
         head: String,
+        /// What the base branch points to now.
         #[arg(long)]
         main: Option<String>,
     },
@@ -201,6 +207,15 @@ fn main() -> Result<()> {
     let event = match cli.cmd {
         Cmd::Sim(_) | Cmd::Init | Cmd::Adapter { .. } => unreachable!("handled above"),
         Cmd::Status => return print_status(&store, cli.json),
+        Cmd::Stats => {
+            let v = view::stats(store.state(), now());
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print!("{}", view::stats_text(&v));
+            }
+            return Ok(());
+        }
         Cmd::Board { out } => {
             let md = view::markdown(store.state());
             match out {
@@ -277,7 +292,7 @@ fn main() -> Result<()> {
             check_report(&fc, store.state(), ev)?
         }
         Cmd::Queue { what } => match what {
-            QueueSignal::Landed { branch, head, main } => Event::Landed { branch, head, main },
+            QueueSignal::Landed { branch, head, main } => Event::Landed { branch, head: full_sha(&fc, head), main },
             QueueSignal::Rejected { branch, head, conflict, checks, other } => {
                 let reason = match (conflict.is_empty(), checks, other) {
                     (false, None, None) => Rejection::Conflict { files: conflict },
@@ -285,7 +300,7 @@ fn main() -> Result<()> {
                     (true, None, Some(reason)) => Rejection::Other { reason },
                     _ => bail!("give exactly one of --conflict, --checks, --other"),
                 };
-                Event::Rejected { branch, head, reason }
+                Event::Rejected { branch, head: full_sha(&fc, head), reason }
             }
             QueueSignal::Flake { test } => Event::MainFlake { test },
         },
@@ -318,7 +333,7 @@ fn report_event(what: Report, session: SessionId) -> Result<Event> {
                 let (lane, n) = o.split_once('=').context("--ordinal lane=N")?;
                 ordinals.insert(lane.to_string(), n.parse().context("--ordinal lane=N")?);
             }
-            Event::Done { session, report: orchestra_core::Report { branch, head, base, diff_lines, evidence, ordinals, dirty, summary } }
+            Event::Done { session, report: orchestra_core::Report { branch, head, base, diff_lines, evidence, ordinals, dirty, summary, ..Default::default() } }
         }
         Report::Ask { text } => Event::Ask { session, question: text.join(" ") },
         Report::Heartbeat => Event::Heartbeat { session },
@@ -383,11 +398,16 @@ fn open_store(fc: &FileConfig) -> Result<Store> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let store = Store::open(&db, fc.engine.clone(), fc.runtime.snapshot_every)?;
+    let store = Store::open(&db, fc.engine.clone())?;
     if let Some((old, new)) = &store.policy_change {
         eprintln!("policy changed: {old} -> {new}; in-flight tasks follow the new policy");
     }
     Ok(store)
+}
+
+/// The engine compares heads as text; a person may type a short one.
+fn full_sha(fc: &FileConfig, head: String) -> String {
+    fc.git().and_then(|repo| repo.commit(&head)).unwrap_or(head)
 }
 
 /// What git can tell about a report, before the engine sees it.

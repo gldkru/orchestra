@@ -17,6 +17,7 @@ max_active = 2
 [[profiles]]
 name = "w"
 pool = "work"
+provider = "models"
 [routing]
 default = "w"
 [runtime]
@@ -38,6 +39,11 @@ struct Project(tempfile::TempDir);
 impl Project {
     /// A git project with one S task whose worker runs in its own worktree.
     fn new(extra: &str) -> Self {
+        Self::with("", extra)
+    }
+
+    /// The same with more task fields.
+    fn with(task: &str, extra: &str) -> Self {
         let p = Project(tempfile::tempdir().unwrap());
         p.git(p.dir(), &["init", "-q", "-b", "main"]);
         std::fs::write(p.dir().join("a"), "1\n").unwrap();
@@ -46,13 +52,18 @@ impl Project {
         p.git(p.dir(), &["commit", "-qm", "init"]);
         ok(p.orchestra(p.dir(), &["init"]));
         p.config(extra);
-        std::fs::write(p.dir().join(".orchestra/tasks/t.toml"), "[[tasks]]\nkey = \"a\"\ntier = \"S\"\n").unwrap();
+        std::fs::write(p.dir().join(".orchestra/tasks/t.toml"), format!("[[tasks]]\nkey = \"a\"\ntier = \"S\"\n{task}")).unwrap();
         ok(p.orchestra(p.dir(), &["add", ".orchestra/tasks/t.toml"]));
-        for _ in 0..3 {
-            ok(p.orchestra(p.dir(), &["run", "--once"]));
-        }
-        assert_eq!(p.status()["tasks"][0]["phase"], "Running");
+        p.settle("Running");
         p
+    }
+
+    /// Run the effects that are due; the task then is in `phase`.
+    fn settle(&self, phase: &str) {
+        for _ in 0..3 {
+            ok(self.orchestra(self.dir(), &["run", "--once"]));
+        }
+        assert_eq!(self.status()["tasks"][0]["phase"], phase);
     }
 
     fn dir(&self) -> &Path {
@@ -90,8 +101,13 @@ impl Project {
 
     /// The worker reports `head` from its worktree; the refusal, if any.
     fn done(&self, head: &str) -> Result<(), String> {
+        self.done_with(head, &[])
+    }
+
+    fn done_with(&self, head: &str, more: &[&str]) -> Result<(), String> {
         let session = self.status()["tasks"][0]["worker"].to_string();
-        let o = self.orchestra(&self.worktree(), &["report", "--session", &session, "done", "--branch", "task/a", "--head", head]);
+        let args = ["report", "--session", &session, "done", "--branch", "task/a", "--head", head];
+        let o = self.orchestra(&self.worktree(), &[&args, more].concat());
         if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
     }
 
@@ -192,6 +208,57 @@ fn a_report_must_match_the_repository() {
     std::fs::remove_file(p.worktree().join("forgotten")).unwrap();
     p.done(&head[..9]).unwrap();
     assert_eq!(p.status()["tasks"][0]["head"], json!(head), "the engine gets the full SHA");
+}
+
+#[test]
+fn an_approval_survives_a_clean_rebase_and_nothing_else() {
+    let p = Project::with("human_gate = true\n", "[handles.enqueue]\ncmd = [\"true\"]\n[repo]\n");
+    let ws = p.worktree();
+    p.done(&p.commit("work\n")).unwrap();
+    assert_eq!(p.status()["tasks"][0]["phase"], "AwaitingHuman");
+    ok(p.orchestra(p.dir(), &["approve", "a"]));
+
+    let rejected = |head: &str| {
+        ok(p.orchestra(p.dir(), &["queue", "rejected", "--branch", "task/a", "--head", head, "--conflict", "b"]));
+        p.settle("Running");
+    };
+    let head = || p.git(&ws, &["rev-parse", "HEAD"]);
+    // A short head is the same head.
+    rejected(&head()[..9]);
+    std::fs::write(p.dir().join("b"), "").unwrap();
+    p.git(p.dir(), &["add", "b"]);
+    p.git(p.dir(), &["commit", "-qm", "main moves"]);
+    let before = head();
+    p.git(&ws, &["rebase", "-q", "main"]);
+    assert_ne!(before, head());
+    p.done(&head()).unwrap();
+    assert_eq!(p.status()["tasks"][0]["phase"], "Enqueued");
+
+    rejected(&head());
+    p.done(&p.commit("other work\n")).unwrap();
+    assert_eq!(p.status()["tasks"][0]["phase"], "AwaitingHuman");
+}
+
+#[test]
+fn a_renumber_may_change_the_number_only() {
+    for (body, phase) in [("-- step 1\n", "AwaitingHuman"), ("-- step\n", "Enqueued")] {
+        let lane = "[[lanes]]\nname = \"migration\"\nnext = 10\n[handles.enqueue]\ncmd = [\"true\"]\n[repo]\n";
+        let p = Project::with("human_gate = true\nlanes = [\"migration\"]\n", lane);
+        let ws = p.worktree();
+        std::fs::write(ws.join("0009_x.sql"), body).unwrap();
+        p.git(&ws, &["add", "."]);
+        p.git(&ws, &["commit", "-qm", "work"]);
+        p.done_with(&p.git(&ws, &["rev-parse", "HEAD"]), &["--ordinal", "migration=9"]).unwrap();
+        ok(p.orchestra(p.dir(), &["approve", "a"]));
+        p.settle("Running");
+        p.git(&ws, &["mv", "0009_x.sql", "0010_x.sql"]);
+        if phase == "AwaitingHuman" {
+            std::fs::write(ws.join("0010_x.sql"), "-- step 2\n").unwrap();
+        }
+        p.git(&ws, &["commit", "-qam", "renumber"]);
+        p.done_with(&p.git(&ws, &["rev-parse", "HEAD"]), &["--ordinal", "migration=10"]).unwrap();
+        assert_eq!(p.status()["tasks"][0]["phase"], phase);
+    }
 }
 
 #[test]
@@ -339,4 +406,94 @@ fn removing_a_workspace_keeps_uncommitted_work_on_the_branch() {
     std::fs::write(p.worktree().join("draft"), "").unwrap();
     ok(orca.effect(&p, json!({"id": 5, "op": "remove_workspace", "task": "a", "workspace": p.worktree()})));
     assert_eq!(p.git(p.dir(), &["show", "--format=%s", "--name-only", "task/a"]), "wip: checkpoint\n\ndraft");
+}
+
+#[test]
+fn the_project_check_refuses_a_report_before_the_engine_sees_it() {
+    let p = Project::new("[repo]\ncheck = [\"sh\", \"-c\", \"echo checking; grep -q good a || exit 3; test ! -e ../../../litter || touch made\"]\n");
+    let err = p.done(&p.commit("bad\n")).unwrap_err();
+    assert!(err.contains("exit status: 3"), "{err}");
+    assert_eq!((&p.status()["tasks"][0]["phase"], &p.status()["tasks"][0]["head"]), (&json!("Running"), &json!(null)));
+    let head = p.commit("good\n");
+    std::fs::write(p.dir().join("litter"), "").unwrap();
+    assert!(p.done(&head).unwrap_err().contains("made"), "a check that changes files checked something else");
+    std::fs::remove_file(p.dir().join("litter")).unwrap();
+    std::fs::remove_file(p.worktree().join("made")).unwrap();
+    p.git(&p.worktree(), &["checkout", "-q", "HEAD~1"]);
+    assert!(p.done(&head).unwrap_err().contains("check it out"), "the check runs on the reported commit");
+    p.git(&p.worktree(), &["checkout", "-q", "task/a"]);
+    p.done(&head).unwrap();
+}
+
+#[test]
+fn a_project_check_that_hangs_is_killed() {
+    let p = Project::new("[repo]\ncheck = [\"sleep\", \"60\"]\ncheck_timeout_secs = 1\n");
+    assert!(p.done(&p.commit("work\n")).unwrap_err().contains("did not finish in 1s"));
+}
+
+fn poll(p: &Project, name: &str, env: &[(&str, &Path)]) {
+    let mut c = p.command(p.dir(), &["adapter", name, "sync"]);
+    c.env("ORCHESTRA_BIN", BIN).env("ORCHESTRA_CONFIG", p.dir().join(".orchestra/orchestra.toml")).envs(env.iter().copied());
+    ok(c.output().unwrap());
+}
+
+/// Session files as `omp` writes them.
+#[test]
+fn omp_sessions_report_cost_and_rate_limits() {
+    let p = Project::new("");
+    p.config("[engine]\nbudget_cents = 200\n");
+    let sessions = tempfile::tempdir().unwrap();
+    let ws = p.worktree();
+    let name = format!("-{}", ws.strip_prefix(p.dir().parent().unwrap()).unwrap().display()).replace('/', "-");
+    let dir = sessions.path().join(name);
+    let time = |ago: u64| {
+        let o = Command::new("date").args(["-u", "-d", &format!("{ago} seconds ago"), "+%Y-%m-%dT%H:%M:%S.123Z"]).output().unwrap();
+        String::from_utf8(ok(o).stdout).unwrap().trim().to_string()
+    };
+    let answer = |usd: f64| json!({"type": "message", "timestamp": time(0), "message": {"role": "assistant", "stopReason": "stop", "usage": {"cost": {"total": usd}}}});
+    let file = |name: &str, cwd: &Path, started: u64, entries: &[Value]| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let head = [json!({"type": "title"}), json!({"type": "session", "cwd": cwd, "timestamp": time(started)})];
+        let lines: Vec<String> = head.iter().chain(entries).map(Value::to_string).collect();
+        std::fs::write(path, lines.join("\n") + "\n{\"type\":\"mess").unwrap();
+    };
+    let env = [("HOME", p.dir().parent().unwrap()), ("OMP_SESSIONS", sessions.path())];
+    file("own.jsonl", &ws, 0, &[answer(0.5), answer(0.25)]);
+    file("own/Sub.jsonl", &ws, 0, &[answer(0.5)]);
+    file("elsewhere.jsonl", Path::new("/other"), 0, &[answer(9.0)]);
+    file("earlier.jsonl", &ws, 9999, &[answer(9.0)]);
+    poll(&p, "omp", &env);
+    assert_eq!(p.status()["tasks"][0]["cents"], 125);
+    assert_eq!(p.status()["cooldown"], json!({}));
+
+    let refused = json!({"type": "message", "timestamp": time(0), "message": {"role": "assistant", "stopReason": "error", "errorStatus": 429, "errorMessage": "slow down"}});
+    file("own.jsonl", &ws, 0, &[refused.clone(), answer(0.75)]);
+    poll(&p, "omp", &env);
+    assert_eq!(p.status()["cooldown"], json!({}), "it was answered since");
+    file("own.jsonl", &ws, 0, &[answer(0.75), refused]);
+    poll(&p, "omp", &env);
+    assert!(p.status()["cooldown"]["models"].is_u64());
+
+    file("own.jsonl", &ws, 0, &[answer(2.0)]);
+    poll(&p, "omp", &env);
+    assert_eq!(p.status()["decisions"][0]["kind"], "cost_exceeded");
+    let stats = text(&ok(p.orchestra(p.dir(), &["stats"])));
+    assert!(stats.contains("spent $2.50") && stats.contains("Escalated"), "{stats}");
+}
+
+#[test]
+fn a_loaded_host_stops_admission_until_it_has_recovered() {
+    let p = Project::new("");
+    let proc = tempfile::tempdir().unwrap();
+    std::fs::write(proc.path().join("loadavg"), "0.00 0.00 0.00 1/1 1\n").unwrap();
+    let pressure = |free_mb: u64| {
+        std::fs::write(proc.path().join("meminfo"), format!("MemTotal: 1 kB\nMemAvailable: {} kB\n", free_mb * 1024)).unwrap();
+        poll(&p, "host", &[("HOST_PROC", proc.path()), ("HOST_POOLS", Path::new("work")), ("HOST_MIN_DISK_MB", Path::new("0"))]);
+        p.status()["pressure"].clone()
+    };
+    assert_eq!(pressure(2100), json!([]));
+    assert_eq!(pressure(2000), json!(["work"]));
+    assert_eq!(pressure(2100), json!(["work"]), "not yet clear of the limit");
+    assert_eq!(pressure(2600), json!([]));
 }

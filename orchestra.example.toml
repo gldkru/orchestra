@@ -1,7 +1,7 @@
 # orchestra.toml: engine policy + runtime + adapters.
 # Engine sections are validated on load; unknown keys are errors.
-# Changing policy is safe while tasks are in flight: the log since the last
-# snapshot replays under the old policy, then the new one applies.
+# Changing policy is safe while tasks are in flight: they follow the new one
+# from the next event on.
 
 [engine]
 priorities = ["p0", "fast", "p1", "p2", "p3"]
@@ -14,6 +14,7 @@ max_rejections = 3            # merge-queue rejections before escalation
 max_review_attempts = 2
 max_report_fixes = 2          # refused done reports (dirty tree, wrong head...)
 budget_overrun_pct = 150      # diff > budget_lines * 1.5 -> decision
+budget_cents = 0              # cost of a task -> decision; 0 = no limit (needs the omp poll)
 park_idle_after_secs = 1200   # idle sessions older than this may be stopped
 queue_silent_secs = 7200
 stop_worker_on_enqueue = true
@@ -84,6 +85,8 @@ backoff_secs = 10
 [repo]
 # fetch = "origin"        # branches of other machines
 # publish = "origin"      # where the merge queue reads branches ("." = here)
+# check = ["cargo", "check", "--workspace"]   # quick; a report must pass it
+# check_timeout_secs = 600
 
 # Environment of every handle and poll.
 [env]
@@ -125,3 +128,13 @@ every_secs = 20
 # [[polls]]
 # cmd = ["orchestra", "adapter", "locktender", "sync"]
 # every_secs = 20
+
+# Cost and rate limits of omp agents.
+# [[polls]]
+# cmd = ["orchestra", "adapter", "omp", "sync"]
+# every_secs = 30
+
+# Start nobody new while this machine is short of memory, disk or CPU (Linux).
+# [[polls]]
+# cmd = ["orchestra", "adapter", "host", "sync"]
+# env = { HOST_POOLS = "workers reviewers", HOST_MIN_FREE_MB = "2048", HOST_MIN_DISK_MB = "5120", HOST_MAX_LOAD_PCT = "200" }

@@ -50,6 +50,9 @@ pub struct State {
     /// Pools reporting host pressure.
     pub pressure: BTreeSet<String>,
     pub holds: BTreeMap<String, Hold>,
+    /// Per profile.
+    #[serde(default)]
+    pub tally: BTreeMap<String, Tally>,
     pub next_effect: EffectId,
     pub next_session: SessionId,
     #[serde(skip)]
@@ -133,6 +136,7 @@ impl State {
             return;
         }
         self.idx.by_phase[t.phase as usize].remove(&key(t, ix));
+        *t.time_in.entry(t.phase).or_default() += now - t.since;
         t.phase = phase;
         t.since = now;
         self.idx.by_phase[phase as usize].insert(key(t, ix));
@@ -208,6 +212,13 @@ impl State {
             t.level = l;
         }
         self.rebuild();
+    }
+
+    pub fn tally(&mut self, profile: &str) -> &mut Tally {
+        if !self.tally.contains_key(profile) {
+            self.tally.insert(profile.to_string(), Tally::default());
+        }
+        self.tally.get_mut(profile).expect("just inserted")
     }
 
     pub fn held(&self, pool: &str) -> bool {

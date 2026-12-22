@@ -23,8 +23,6 @@ pub struct RuntimeConfig {
     pub backoff_secs: u64,
     /// An in-flight effect whose executor died is re-run after this.
     pub lease_secs: u64,
-    /// Events between state snapshots; replay covers the rest.
-    pub snapshot_every: u64,
     /// Markdown board rewritten after every change, if set.
     pub board: Option<PathBuf>,
 }
@@ -39,7 +37,6 @@ impl Default for RuntimeConfig {
             max_attempts: 5,
             backoff_secs: 15,
             lease_secs: 900,
-            snapshot_every: 256,
             board: Some(".orchestra/BOARD.md".into()),
         }
     }

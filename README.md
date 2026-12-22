@@ -85,11 +85,14 @@ orchestra run
 ## Features
 
 - **Admission:** critical path first, within limits per pool and per model provider; tasks that claim the same paths never overlap.
-- **Review bound to a commit:** a verdict counts only for the head it names. The reviewer gets its own checkout.
-- **Reports checked against git:** uncommitted files, an unknown commit, a moved or empty branch are refused in the worker's own shell.
+- **Approval bound to the change:** a verdict counts only for the head it names, and the reviewer gets its own checkout. After a clean rebase a review and your approval still hold; after any other change both are asked for again.
+- **Reports checked against git:** uncommitted files, an unknown commit, a moved or empty branch, or a failing quick check of your project (`[repo] check`) are refused in the worker's own shell. A change to files another running task claims is sent back.
 - **Bounded retries:** restarts, review returns and queue rejections have limits; past them the task becomes a decision for you.
 - **Lost sessions:** a closed terminal gets one replacement in the same workspace; a silent agent is nudged first.
 - **No double starts:** launches carry an operation id stored before the call, so a retry finds the same agent.
+- **Budgets:** a task that outgrows its diff size or its cost (`budget_cents`, for `omp` agents) waits for your decision.
+- **Limits noticed:** a provider's rate limit or a host short of memory, disk or CPU pauses new starts (optional polls `omp` and `host`).
+- **`orchestra stats`:** time per phase, time spent waiting for you, losses, returns and cost per profile.
 - **Numbered resources:** migrations or ADRs get their numbers in landing order.
 - **Stacked branches, holds and human gates.**
 - **Live config:** edits to `orchestra.toml` apply to a running `run`; a broken edit is logged and ignored.
@@ -100,7 +103,7 @@ orchestra run
 | Tier | Setup | Expectation |
 |---|---|---|
 | **1: tried with real agents** | One machine, Orca with `omp` agents, one worker and one reviewer at a time | The path to start with |
-| **2: covered by tests only** | The Locktender hand-over from this version, several workers at once, other Orca agents | Expect rough edges |
+| **2: covered by tests only** | The Locktender hand-over from this version, several workers at once, other Orca agents, the `omp` and `host` polls | Expect rough edges |
 | **Not supported** | Workers on another machine | See the [backlog](docs/POST_SPIKE_BACKLOG.md) |
 
 Agents run with your user's rights. Orchestra does not sandbox them.

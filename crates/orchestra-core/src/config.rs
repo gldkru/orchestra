@@ -43,6 +43,9 @@ pub struct EngineConfig {
     pub max_report_fixes: u32,
     /// Escalate when diff exceeds `budget_lines * budget_overrun_pct / 100`.
     pub budget_overrun_pct: u32,
+    /// Cost of a task between two decisions, unless it sets its own; 0 = no
+    /// limit.
+    pub budget_cents: u32,
     /// Idle sessions older than this may be stopped to admit queued work.
     pub park_idle_after_secs: u64,
     /// Merge-queue silence that raises a decision.
@@ -66,6 +69,7 @@ impl Default for EngineConfig {
             max_review_attempts: 2,
             max_report_fixes: 2,
             budget_overrun_pct: 150,
+            budget_cents: 0,
             park_idle_after_secs: 1200,
             queue_silent_secs: 7200,
             stop_worker_on_enqueue: true,

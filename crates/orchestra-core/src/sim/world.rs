@@ -57,6 +57,8 @@ pub(super) struct World<'a> {
     queue_gen: HashMap<String, u32>,
     heads: u64,
     retries: HashMap<String, u32>,
+    /// Only grows, so each report is above the task's last grant.
+    cents: u32,
 }
 
 impl<'a> World<'a> {
@@ -71,6 +73,7 @@ impl<'a> World<'a> {
             queue_gen: HashMap::new(),
             heads: 0,
             retries: HashMap::new(),
+            cents: 0,
         }
     }
 
@@ -107,7 +110,11 @@ impl<'a> World<'a> {
                     self.push_tick(t + self.b.tick_secs);
                     Event::Tick
                 }
-                What::Report { session, dirty, over_budget } => report(s, session, dirty, over_budget, &mut self.heads),
+                What::Report { session, dirty, over_budget } => {
+                    // No draw without the fault: other streams stay as they are.
+                    let new_patch = self.b.p_new_patch > 0 && self.rng.chance(self.b.p_new_patch);
+                    report(s, session, dirty, over_budget, new_patch, &mut self.heads)
+                }
                 What::Land { branch, head, generation } => match self.land(s, t, branch, head, generation) {
                     Some(ev) => ev,
                     None => continue,
@@ -202,6 +209,10 @@ impl<'a> World<'a> {
         // Draw every fault so the stream does not depend on which fires.
         let (exit, stall, ask) = (self.rng.chance(b.p_exit), self.rng.chance(b.p_stall), self.rng.chance(b.p_ask));
         let (dirty, over_budget) = (self.rng.chance(b.p_dirty), self.rng.chance(b.p_over_budget));
+        if b.p_over_cost > 0 && self.rng.chance(b.p_over_cost) {
+            self.cents += 1000;
+            self.push(t + dur / 4, guard, What::Event(Event::Usage { session, cents: self.cents }));
+        }
         if exit {
             self.push(t + dur / 2, guard, What::Event(Event::Exited { session, reason: "injected".into() }));
         } else if stall {
@@ -277,7 +288,7 @@ impl<'a> World<'a> {
         }
         match kind {
             DecisionKind::Question => Some(Event::Answer { task: task?, text: "do the simple thing".into() }),
-            DecisionKind::BudgetExceeded => resolve(Resolution::Accept),
+            DecisionKind::BudgetExceeded | DecisionKind::CostExceeded | DecisionKind::LandedOther => resolve(Resolution::Accept),
             DecisionKind::HumanGate => Some(Event::Approve { task: task? }),
             DecisionKind::Escalation => {
                 let n = self.retries.entry(task?).or_default();
@@ -300,12 +311,12 @@ fn x_epoch(sessions: &HashMap<SessionId, Sess>, id: SessionId) -> u32 {
 fn is_signal(ev: &Event) -> bool {
     matches!(
         ev,
-        Event::Done { .. } | Event::Ask { .. } | Event::Heartbeat { .. } | Event::Exited { .. } | Event::Verdict { .. } | Event::Landed { .. } | Event::Rejected { .. }
+        Event::Done { .. } | Event::Ask { .. } | Event::Heartbeat { .. } | Event::Exited { .. } | Event::Verdict { .. } | Event::Usage { .. } | Event::Landed { .. } | Event::Rejected { .. }
     )
 }
 
 /// Build the worker's report from what a real worker would observe.
-fn report(s: &State, session: SessionId, dirty: bool, over_budget: bool, heads: &mut u64) -> Event {
+fn report(s: &State, session: SessionId, dirty: bool, over_budget: bool, new_patch: bool, heads: &mut u64) -> Event {
     *heads += 1;
     let Some(x) = s.sessions.get(&session) else {
         // Stale delivery for a session the engine already dropped.
@@ -324,6 +335,8 @@ fn report(s: &State, session: SessionId, dirty: bool, over_budget: bool, heads: 
         ordinals,
         dirty,
         summary: String::new(),
+        files: vec![],
+        same_patch: !new_patch && matches!(t.resume, Some(Message::Rebase { .. } | Message::Renumber { .. })),
     };
     Event::Done { session, report }
 }

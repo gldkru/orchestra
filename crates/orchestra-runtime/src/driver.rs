@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,29 @@ pub fn run_poll(poll: &PollConfig, fc: &FileConfig) -> Outcome {
 /// first use, before an upgrade can replace the file.
 static EXE: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::current_exe().ok());
 
+/// Wait for a child that leads its own process group; `None` = killed after
+/// `timeout_secs`. The rest of the group goes in either case.
+pub(crate) fn wait(child: &mut Child, timeout_secs: u64) -> std::io::Result<Option<ExitStatus>> {
+    let pid = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None if Instant::now() >= deadline => {
+                // SAFETY: signalling our own child's process group.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                child.wait()?;
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    // Reap stragglers that outlived the leader.
+    // SAFETY: as above.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    Ok(status)
+}
+
 /// The child gets its own process group, which is killed whole on timeout,
 /// so adapters cannot leave orphans behind.
 fn exec(
@@ -68,7 +91,6 @@ fn exec(
         Ok(c) => c,
         Err(e) => return Outcome::Permanent(format!("spawn {}: {e}", argv[0])),
     };
-    let pid = child.id() as i32;
     // Small payloads: write all, close stdin, then drain on threads so a
     // chatty child cannot block on a full pipe.
     if let Some(mut stdin) = child.stdin.take() {
@@ -86,22 +108,10 @@ fn exec(
         let _ = err_pipe.read_to_end(&mut b);
         b
     });
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() >= deadline => {
-                // SAFETY: signalling our own child's process group.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Outcome::Transient(format!("wait: {e}")),
-        }
+    let status = match wait(&mut child, timeout_secs) {
+        Ok(status) => status,
+        Err(e) => return Outcome::Transient(format!("wait: {e}")),
     };
-    // Reap stragglers that outlived the leader.
-    unsafe { libc::kill(-pid, libc::SIGKILL) };
     let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
     let tail = |s: &str| s.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");

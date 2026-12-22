@@ -176,6 +176,149 @@ fn stacked_child_is_rebased_when_the_parent_moves() {
     assert_eq!(h.phase("b"), Phase::Enqueued);
 }
 
+#[test]
+fn spending_past_the_budget_waits_for_a_decision() {
+    let mut cfg = config(1, 4, 1, &[Tier::M]);
+    cfg.engine.budget_cents = 100;
+    let mut h = H::new(cfg);
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    let spend = |h: &mut H, cents| h.send(Event::Usage { session: h.s.sessions.values().find(|x| x.is_active()).unwrap().id, cents }).unwrap();
+    spend(&mut h, 90);
+    spend(&mut h, 90);
+    assert_eq!((h.phase("a"), h.s.task(0).cost()), (Phase::Running, 90), "a repeat is not new spending");
+    let out = spend(&mut h, 101);
+    assert!(out.iter().any(|e| matches!(e, Effect::StopSession { checkpoint: true, .. })), "{out:?}");
+    let d = h.s.decisions.iter().find(|d| d.open && d.kind == DecisionKind::CostExceeded).unwrap().id;
+    h.send(Event::Resolve { decision: d, resolution: Resolution::Accept }).unwrap();
+    spend(&mut h, 201);
+    assert_eq!(h.phase("a"), Phase::Running, "the decision granted the budget again");
+    // The reviewer has a workspace, and so a meter, of its own.
+    h.done("a", |_| {});
+    spend(&mut h, 1);
+    assert_eq!((h.phase("a"), h.s.task(0).cost()), (Phase::Escalated, 202));
+    assert_eq!((h.s.tally["w"].cents, h.s.tally["r"].cents), (201, 1));
+}
+
+fn passed(h: &mut H, key: &str) {
+    let ix = h.s.task_ix(key).unwrap();
+    let (session, head) = (h.s.task(ix).reviewer.unwrap(), h.s.task(ix).head.clone());
+    h.send(Event::Verdict { session, head, verdict: Verdict::Pass }).unwrap();
+}
+
+fn rejected(h: &mut H, key: &str, reason: Rejection) -> Vec<Effect> {
+    let t = h.s.task(h.s.task_ix(key).unwrap());
+    let ev = Event::Rejected { branch: t.branch.clone(), head: t.enqueued_head.clone().unwrap(), reason };
+    h.send(ev).unwrap()
+}
+
+/// A fix for a queue rejection is new code: neither the review nor the
+/// person's approval covers it. An unchanged patch keeps both.
+#[test]
+fn approvals_do_not_outlive_the_patch() {
+    let mut h = H::new(config(1, 4, 1, &[Tier::M]));
+    let mut a = task("a", Tier::M);
+    a.human_gate = true;
+    add(&mut h, vec![a]).unwrap();
+    assert!(h.send(Event::Approve { task: "a".into() }).is_err(), "nothing to approve yet");
+    h.done("a", |_| {});
+    passed(&mut h, "a");
+    h.send(Event::Approve { task: "a".into() }).unwrap();
+    assert_eq!(h.phase("a"), Phase::Enqueued);
+
+    rejected(&mut h, "a", Rejection::Conflict { files: vec!["x".into()] });
+    h.done("a", |r| r.same_patch = true);
+    assert_eq!(h.phase("a"), Phase::Enqueued, "a clean rebase needs nobody");
+
+    rejected(&mut h, "a", Rejection::Checks { log: "test x failed".into() });
+    h.done("a", |_| {});
+    assert_eq!(h.phase("a"), Phase::InReview);
+    passed(&mut h, "a");
+    assert_eq!(h.phase("a"), Phase::AwaitingHuman);
+}
+
+#[test]
+fn an_answered_question_waives_neither_evidence_nor_budget() {
+    let mut cfg = config(1, 4, 1, &[Tier::M]);
+    cfg.engine.evidence_tiers = vec![Tier::M];
+    let mut h = H::new(cfg);
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    let session = h.worker("a");
+    h.send(Event::Ask { session, question: "which?".into() }).unwrap();
+    h.send(Event::Answer { task: "a".into(), text: "this".into() }).unwrap();
+    let out = h.done("a", |r| r.evidence.clear());
+    assert!(out.iter().any(|e| matches!(e, Effect::SendMessage { message: Message::FixReport { .. }, .. })), "{out:?}");
+    h.done("a", |r| r.diff_lines = 601);
+    assert!(h.s.decisions.iter().any(|d| d.open && d.kind == DecisionKind::BudgetExceeded));
+}
+
+/// a <- b <- c, all in the merge queue.
+fn enqueued_stack() -> H {
+    let mut h = H::new(config(3, 3, 1, &[]));
+    let (mut b, mut c) = (task("b", Tier::S), task("c", Tier::S));
+    b.stacked_on = Some("a".into());
+    c.stacked_on = Some("b".into());
+    add(&mut h, vec![task("a", Tier::S), b, c]).unwrap();
+    h.done("a", |r| r.head = "a1".into());
+    h.done("b", |r| (r.head, r.base) = ("b1".into(), Some("a1".into())));
+    h.done("c", |r| (r.head, r.base) = ("c1".into(), Some("b1".into())));
+    assert_eq!([h.phase("a"), h.phase("b"), h.phase("c")], [Phase::Enqueued; 3]);
+    h
+}
+
+fn dequeued(out: &[Effect]) -> Vec<&str> {
+    let mut keys: Vec<&str> = out.iter().filter_map(|e| if let Effect::Dequeue { task, .. } = e { Some(task.as_str()) } else { None }).collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn a_stack_leaves_the_merge_queue_whole() {
+    let mut h = enqueued_stack();
+    let out = rejected(&mut h, "a", Rejection::Checks { log: "red".into() });
+    assert_eq!(dequeued(&out), ["b", "c"], "the queue dropped a itself");
+    assert_eq!((h.phase("b"), h.phase("c")), (Phase::Approved, Phase::Approved));
+
+    let mut h = enqueued_stack();
+    let out = h.send(Event::Cancel { task: "a".into() }).unwrap();
+    assert_eq!(dequeued(&out), ["a", "b", "c"]);
+    assert_eq!(h.phase("b"), Phase::Escalated);
+}
+
+#[test]
+fn another_landed_commit_is_a_decision() {
+    for (resolution, phase) in [(Resolution::Accept, Phase::Landed), (Resolution::Retry { profile: None }, Phase::Enqueued)] {
+        let mut h = enqueued_stack();
+        let out = h.send(Event::Landed { branch: "task/a".into(), head: "a2".into(), main: None }).unwrap();
+        assert_eq!(dequeued(&out), ["b", "c"]);
+        assert_eq!(h.phase("a"), Phase::Escalated);
+        let d = h.s.decisions.iter().find(|d| d.open && d.kind == DecisionKind::LandedOther).unwrap().id;
+        h.send(Event::Resolve { decision: d, resolution }).unwrap();
+        assert_eq!(h.phase("a"), phase);
+        assert!(h.s.decisions.iter().all(|d| !d.open));
+    }
+}
+
+#[test]
+fn a_change_to_a_file_of_another_live_task_is_refused() {
+    let mut h = H::new(config(3, 3, 1, &[]));
+    let (mut a, mut b, mut c) = (task("a", Tier::S), task("b", Tier::S), task("c", Tier::S));
+    a.claims = vec!["src/a".into()];
+    b.claims = vec!["src/b".into()];
+    c.claims = vec!["src/b".into()];
+    c.stacked_on = Some("b".into());
+    add(&mut h, vec![a, b, c]).unwrap();
+    let out = h.done("a", |r| r.files = vec!["src/a/x.rs".into(), "src/b/y.rs".into()]);
+    let refusal = out.iter().find_map(|e| if let Effect::SendMessage { message: Message::FixReport { problem }, .. } = e { Some(problem.as_str()) } else { None });
+    assert!(refusal.is_some_and(|p| p.contains("src/b/y.rs") && p.contains("task b")), "{out:?}");
+    // Nobody claims the lock file: allowed, but visible.
+    h.done("a", |r| r.files = vec!["src/a/x.rs".into(), "Cargo.lock".into()]);
+    assert_eq!(h.phase("a"), Phase::Enqueued);
+    assert_eq!(h.s.task(0).outside_claims, ["Cargo.lock"]);
+    h.done("b", |r| (r.head, r.files) = ("b1".into(), vec!["src/b/y.rs".into()]));
+    h.done("c", |r| (r.base, r.files) = (Some("b1".into()), vec!["src/b/y.rs".into()]));
+    assert_eq!(h.phase("c"), Phase::Enqueued, "a stack shares its files");
+}
+
 /// Found by `orchestra sim -n 1000`: a stacked child retried after its
 /// parent was cancelled waited for the parent's merge forever.
 #[test]

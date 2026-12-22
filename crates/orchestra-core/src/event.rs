@@ -25,6 +25,12 @@ pub struct Report {
     pub dirty: bool,
     #[serde(default)]
     pub summary: String,
+    /// Paths the branch changes against its base.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Git found the patch equal to the one this task reported before.
+    #[serde(default)]
+    pub same_patch: bool,
 }
 
 /// A task in flight under another process, with what exists of it.
@@ -111,6 +117,8 @@ pub enum Event {
     /// older head is stale.
     Verdict { session: SessionId, #[serde(default)] head: Option<String>, verdict: Verdict },
     RateLimited { provider: String, until: Ts },
+    /// Spent so far in the session's workspace, by every session in it.
+    Usage { session: SessionId, cents: u32 },
     Pressure { pool: String, high: bool },
     // Merge queue signals, addressed by branch.
     Landed { branch: String, head: String, #[serde(default)] main: Option<String> },

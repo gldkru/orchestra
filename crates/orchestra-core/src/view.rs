@@ -12,7 +12,9 @@ pub struct TaskView<'a> {
     pub title: &'a str,
     pub tier: Tier,
     pub phase: Phase,
+    pub created: Ts,
     pub since: Ts,
+    pub cents: u32,
     pub profile: &'a str,
     pub branch: &'a str,
     pub head: Option<&'a str>,
@@ -22,6 +24,7 @@ pub struct TaskView<'a> {
     pub worker: Option<SessionId>,
     pub reviewer: Option<SessionId>,
     pub waiting_on: String,
+    pub outside_claims: &'a [String],
 }
 
 /// Records as the outside sees them: tasks by key, never by index.
@@ -35,6 +38,10 @@ pub struct SessionView<'a> {
     pub state: SessionState,
     pub since: Ts,
     pub handle: Option<&'a str>,
+    pub provider: &'a str,
+    pub workspace: Option<&'a str>,
+    /// Known spending in the workspace.
+    pub cents: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +61,10 @@ pub struct StatusView<'a> {
     pub decisions: Vec<DecisionView<'a>>,
     pub lane_next: &'a std::collections::BTreeMap<String, u32>,
     pub holds: Vec<&'a Hold>,
+    /// Provider -> end of its rate limit.
+    pub cooldown: &'a std::collections::BTreeMap<String, Ts>,
+    /// Pools under host pressure.
+    pub pressure: &'a std::collections::BTreeSet<String>,
     pub pending_effects: usize,
 }
 
@@ -64,15 +75,22 @@ pub fn status(s: &State) -> StatusView<'_> {
         sessions: s
             .sessions
             .values()
-            .map(|x| SessionView {
-                id: x.id,
-                task: &s.task(x.task).spec.key,
-                role: x.role,
-                profile: &x.profile,
-                pool: &x.pool,
-                state: x.state,
-                since: x.since,
-                handle: x.ext.as_deref(),
+            .map(|x| {
+                let t = s.task(x.task);
+                let workspace = t.workspace_of(x.role);
+                SessionView {
+                    id: x.id,
+                    task: &t.spec.key,
+                    role: x.role,
+                    profile: &x.profile,
+                    pool: &x.pool,
+                    state: x.state,
+                    since: x.since,
+                    handle: x.ext.as_deref(),
+                    provider: &x.provider,
+                    workspace: workspace.map(String::as_str),
+                    cents: workspace.and_then(|w| t.spent.get(w)).copied().unwrap_or(0),
+                }
             })
             .collect(),
         decisions: s
@@ -83,6 +101,8 @@ pub fn status(s: &State) -> StatusView<'_> {
             .collect(),
         lane_next: &s.lane_next,
         holds: s.holds.values().collect(),
+        cooldown: &s.cooldown,
+        pressure: &s.pressure,
         pending_effects: s.pending.len(),
     }
 }
@@ -93,7 +113,9 @@ fn task_view<'a>(s: &'a State, t: &'a Task) -> TaskView<'a> {
         title: &t.spec.title,
         tier: t.spec.tier,
         phase: t.phase,
+        created: t.created,
         since: t.since,
+        cents: t.cost(),
         profile: &t.profile,
         branch: &t.branch,
         head: t.head.as_deref(),
@@ -103,7 +125,66 @@ fn task_view<'a>(s: &'a State, t: &'a Task) -> TaskView<'a> {
         worker: t.worker,
         reviewer: t.reviewer,
         waiting_on: waiting_on(s, t),
+        outside_claims: &t.outside_claims,
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatsView<'a> {
+    pub tasks: usize,
+    pub landed: usize,
+    /// Median time from `add` to landing.
+    pub lead_p50: Option<Ts>,
+    pub cents: u32,
+    /// Seconds all tasks together spent in each phase.
+    pub phases: std::collections::BTreeMap<Phase, Ts>,
+    /// Of these, waiting for an answer, an approval or a decision.
+    pub waiting_for_person: Ts,
+    pub profiles: &'a std::collections::BTreeMap<String, Tally>,
+}
+
+/// Where time and money went, up to `now`.
+pub fn stats(s: &State, now: Ts) -> StatsView<'_> {
+    let mut phases = std::collections::BTreeMap::new();
+    let mut leads = Vec::new();
+    for t in &s.tasks {
+        for (phase, secs) in &t.time_in {
+            *phases.entry(*phase).or_default() += secs;
+        }
+        if !t.phase.is_terminal() {
+            *phases.entry(t.phase).or_default() += now.saturating_sub(t.since);
+        }
+        leads.extend(t.landed_at.map(|at| at - t.created));
+    }
+    leads.sort_unstable();
+    StatsView {
+        tasks: s.tasks.len(),
+        landed: leads.len(),
+        lead_p50: (!leads.is_empty()).then(|| leads[(leads.len() - 1) / 2]),
+        cents: s.tasks.iter().map(Task::cost).sum(),
+        waiting_for_person: [Phase::WaitingAnswer, Phase::AwaitingHuman, Phase::Escalated].iter().filter_map(|p| phases.get(p)).sum(),
+        phases,
+        profiles: &s.tally,
+    }
+}
+
+pub fn stats_text(v: &StatsView) -> String {
+    let hours = |secs: Ts| format!("{}h{:02}m", secs / 3600, secs % 3600 / 60);
+    let dollars = |cents: u32| format!("${}.{:02}", cents / 100, cents % 100);
+    let mut out = String::new();
+    let lead = v.lead_p50.map_or("-".into(), hours);
+    let _ = writeln!(out, "tasks {}  landed {}  median lead {lead}  spent {}", v.tasks, v.landed, dollars(v.cents));
+    let total = v.phases.values().sum::<Ts>().max(1);
+    let _ = writeln!(out, "waiting for a person {} ({}%)\n", hours(v.waiting_for_person), v.waiting_for_person * 100 / total);
+    let _ = writeln!(out, "{:<14}{:>10}{:>7}", "phase", "time", "share");
+    for (phase, secs) in &v.phases {
+        let _ = writeln!(out, "{:<14}{:>10}{:>6}%", format!("{phase:?}"), hours(*secs), secs * 100 / total);
+    }
+    let _ = writeln!(out, "\n{:<20}{:>9}{:>6}{:>10}{:>10}{:>8}{:>10}", "profile", "sessions", "lost", "returned", "rejected", "landed", "spent");
+    for (name, p) in v.profiles {
+        let _ = writeln!(out, "{name:<20}{:>9}{:>6}{:>10}{:>10}{:>8}{:>10}", p.sessions, p.lost, p.returned, p.rejected, p.landed, dollars(p.cents));
+    }
+    out
 }
 
 /// No session works, nothing is in the merge queue, no cooldown runs out:
@@ -165,6 +246,15 @@ pub fn markdown(s: &State) -> String {
             t.returns,
             t.rejections
         );
+    }
+    let strayed: Vec<&Task> = s.tasks.iter().filter(|t| !t.phase.is_terminal() && !t.outside_claims.is_empty()).collect();
+    if !strayed.is_empty() {
+        let _ = writeln!(out, "\n## Changes outside claims\n");
+        for t in strayed {
+            let shown = t.outside_claims.iter().take(5).map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+            let more = t.outside_claims.len().saturating_sub(5);
+            let _ = writeln!(out, "- `{}`: {shown}{}", t.spec.key, if more > 0 { format!(" and {more} more") } else { String::new() });
+        }
     }
     out
 }

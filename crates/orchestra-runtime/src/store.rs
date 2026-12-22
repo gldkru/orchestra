@@ -1,8 +1,8 @@
-//! SQLite (WAL) store: append-only event log, periodic state snapshots and
-//! a transactional effect outbox. One `BEGIN IMMEDIATE` per batch: events,
-//! resulting effects and the snapshot commit together or not at all.
+//! SQLite (WAL) store: the state, an append-only event log for audit and a
+//! transactional effect outbox. One `BEGIN IMMEDIATE` per batch: events,
+//! resulting effects and the state commit together or not at all.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use orchestra_core::{Config, Event, Outcome, Outgoing, State, Ts, admit, apply};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -41,52 +41,29 @@ pub struct Store {
     conn: Connection,
     cfg: Config,
     state: State,
+    /// Last event the cached state covers; -1 = nothing loaded.
     seq: i64,
-    snap_seq: i64,
-    snapshot_every: i64,
     /// `(old, new)` policy fingerprints when this open switched policy.
     pub policy_change: Option<(String, String)>,
 }
 
 impl Store {
-    pub fn open(path: &Path, cfg: Config, snapshot_every: u64) -> Result<Self> {
+    pub fn open(path: &Path, cfg: Config) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
         let state = State::new(&cfg);
-        let mut store =
-            Store { conn, cfg, state, seq: -1, snap_seq: 0, snapshot_every: snapshot_every.max(1) as i64, policy_change: None };
-        store.switch_policy()?;
+        let mut store = Store { conn, cfg, state, seq: -1, policy_change: None };
+        store.refresh()?;
+        let new = fingerprint(&serde_json::to_string(&store.cfg)?);
+        let old = store.meta("policy")?;
+        if old.as_deref() != Some(new.as_str()) {
+            store.set_meta("policy", &new)?;
+            store.policy_change = old.map(|old| (old, new));
+        }
         Ok(store)
-    }
-
-    /// Events since the last snapshot must replay under the policy that
-    /// produced them. On a policy change: replay under the recorded old
-    /// policy, snapshot, then continue under the new one.
-    fn switch_policy(&mut self) -> Result<()> {
-        let new_json = serde_json::to_string(&self.cfg)?;
-        let new = fingerprint(&new_json);
-        let old = self.meta("policy")?;
-        if old.as_deref() == Some(new.as_str()) {
-            return self.refresh();
-        }
-        if let (Some(old), Some(old_json)) = (old, self.meta("policy_json")?) {
-            let current = std::mem::replace(&mut self.cfg, serde_json::from_str(&old_json).context("decode recorded policy")?);
-            self.locked(|s| {
-                s.conn
-                    .prepare_cached("INSERT INTO snapshot (id, seq, json) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET seq = ?1, json = ?2")?
-                    .execute(params![s.seq, serde_json::to_string(&s.state)?])?;
-                s.snap_seq = s.seq;
-                Ok(())
-            })?;
-            self.cfg = current;
-            self.policy_change = Some((old, new.clone()));
-        }
-        self.set_meta("policy", &new)?;
-        self.set_meta("policy_json", &new_json)?;
-        self.refresh()
     }
 
     pub fn state(&self) -> &State {
@@ -101,38 +78,30 @@ impl Store {
         Ok(self.conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
     }
 
-    /// Bring the cached state up to the log: snapshot plus replay. Another
-    /// process may have appended since our last look.
+    /// Load the state again if another process has changed it. Events are
+    /// never replayed: another engine version would decide them differently.
     fn refresh(&mut self) -> Result<()> {
-        let last = self.last_seq()?;
-        if last == self.seq {
+        if self.last_seq()? == self.seq {
             return Ok(());
         }
-        if self.seq < 0 || last < self.seq {
-            let snap: Option<(i64, String)> =
-                self.conn.query_row("SELECT seq, json FROM snapshot WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            (self.state, self.seq) = match snap {
-                Some((seq, json)) => {
-                    let mut s: State = serde_json::from_str(&json).context("decode snapshot")?;
-                    s.rebuild();
-                    (s, seq)
-                }
-                None => (State::new(&self.cfg), 0),
-            };
-            self.snap_seq = self.seq;
+        // One statement: both numbers are of the same moment.
+        let sql = "SELECT (SELECT COALESCE(MAX(seq), 0) FROM events), s.seq, s.json FROM (SELECT 1) LEFT JOIN snapshot AS s ON s.id = 1";
+        let (last, seq, json): (i64, Option<i64>, Option<String>) = self.conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if last != seq.unwrap_or(0) {
+            bail!(
+                "the state is older than the event log: an orchestra before 0.2 wrote here. \
+                 Edit any value of the policy, run `orchestra status` once with that version, then use this one"
+            );
         }
-        let mut stmt = self.conn.prepare_cached("SELECT seq, at, admit, json FROM events WHERE seq > ?1 ORDER BY seq")?;
-        let rows = stmt.query_map([self.seq], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?)))?;
-        for row in rows {
-            let (seq, at, do_admit, json) = row?;
-            let ev: Event = serde_json::from_str(&json).context("decode event")?;
-            // Replay re-derives effects already in the outbox; discard them.
-            apply(&mut self.state, &self.cfg, at as Ts, &ev).map_err(anyhow::Error::msg).context("replay refused a logged event")?;
-            if do_admit {
-                admit(&mut self.state, &self.cfg);
+        self.state = match json {
+            Some(json) => {
+                let mut s: State = serde_json::from_str(&json).context("decode state")?;
+                s.rebuild();
+                s
             }
-            self.seq = seq;
-        }
+            None => State::new(&self.cfg),
+        };
+        self.seq = last;
         Ok(())
     }
 
@@ -191,11 +160,10 @@ impl Store {
                 .prepare_cached("INSERT INTO outbox (id, op, task, json) VALUES (?1, ?2, ?3, ?4)")?
                 .execute(params![o.id as i64, o.effect.handle_name(), task, serde_json::to_string(o)?])?;
         }
-        if self.seq - self.snap_seq >= self.snapshot_every {
+        if n > 0 {
             self.conn
                 .prepare_cached("INSERT INTO snapshot (id, seq, json) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET seq = ?1, json = ?2")?
                 .execute(params![self.seq, serde_json::to_string(&self.state)?])?;
-            self.snap_seq = self.seq;
         }
         Ok(Submitted { results, effects })
     }

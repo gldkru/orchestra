@@ -39,6 +39,10 @@ pub struct Behavior {
     pub p_block: u32,
     pub p_conflict: u32,
     pub p_checks: u32,
+    /// A rebase or renumber that changes the patch.
+    pub p_new_patch: u32,
+    /// A worker that spends more than any budget.
+    pub p_over_cost: u32,
     pub p_effect_fail: u32,
     pub p_rate_limit: u32,
     pub p_idle_exit: u32,
@@ -73,6 +77,8 @@ impl Default for Behavior {
             p_block: 0,
             p_conflict: 0,
             p_checks: 0,
+            p_new_patch: 0,
+            p_over_cost: 0,
             p_effect_fail: 0,
             p_rate_limit: 0,
             p_idle_exit: 0,

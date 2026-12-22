@@ -35,13 +35,13 @@ uses `run_with(…, check = true)` and in `orchestra sim` unless `--bench`.
 |---|---|---|
 | I1 | Claims of distinct live tasks that hold claims do not overlap, unless one is stacked on the other. | overlapping footprints, duplicate work (C-F08, C-F09, W-F15) |
 | I2 | Per pool: sessions ≤ `max_sessions`, busy+starting ≤ `max_active`; per provider: active ≤ `max_active`. | oversubscription, idle RAM (C-F01, C-F02, C-F39, W-F33) |
-| I3 | A task of a tier with review is past review (Approved…Landed) only with `review_passed`. | landing unreviewed work (C-F20) |
+| I3 | A task of a tier with review is past review (Approved…Landed) only with `review_passed`; an enqueued head is the reported one. `review_passed` never outlives its patch (protocol tests). | landing unreviewed work (C-F20, C-F22) |
 | I4 | Running/Enqueued/Landed only after all `after` deps Landed; a stacked child is Enqueued only after its parent is Enqueued/Landed, Landed only after it Landed. | wrong order, wrong base (C-F07, W-F10) |
 | I5 | Each lane has ≤ `max_enqueued` tasks enqueued; in an ordinal lane the enqueued task is the holder and carries the lane's next ordinal. | migration collisions (C-F27, W-F14) |
 | I6 | `attempt ≤ max_attempts`, `returns ≤ max_returns+1`, `rejections ≤ max_rejections+1`, `report_fixes ≤ max_report_fixes+1` between two decisions. | retry loops (W-F25, C-F20) |
 | I7 | Every session is referenced by exactly the task slot it serves; a busy worker belongs to a working phase. | duplicate dispatch, orphan sessions (C-F09, C-F15) |
 | I8 | Phase shape: working phases have a worker, InReview a reviewer, Enqueued an `enqueued_head`, terminal phases hold nothing. | leaks (C-F38, W-F26) |
-| I9 | A human-gated task is Enqueued/Landed only after `approve`. | gate bypass (C-F12) |
+| I9 | A human-gated task is Enqueued/Landed only after `approve` of the same patch. | gate bypass (C-F12) |
 | I10 | Every wait on a person (Escalated, WaitingAnswer, AwaitingHuman) has an open decision. | silent blocked tasks (C-F19) |
 
 The `+1` in I6 is the step that *detects* the overflow and escalates in the
@@ -148,7 +148,7 @@ smaller makespan and full completion. Excludes "38 idle sessions hold
 
 `presets::chaos`: session exits and stalls (with revival), questions, dirty
 reports, budget overruns, review returns and blocks, merge conflicts,
-failed checks, adapter effect failures, provider rate limits, idle exits,
+failed checks, rebases that change the patch, adapter effect failures, provider rate limits, idle exits,
 main flakes, duplicate and stale deliveries, ordinal lanes, stacked
 chains, DAG edges, human gates. 40 seeds × 60 tasks: every step satisfies
 I1–I10 and every task terminates.

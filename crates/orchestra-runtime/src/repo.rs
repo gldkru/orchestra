@@ -1,11 +1,14 @@
 //! The project's own git repository: what a worker reports is checked
 //! against it, and approved commits are handed to the merge queue from it.
 
+use crate::driver;
 use anyhow::{Context, Result, bail};
 use orchestra_core::{Report, Role, SessionId, State};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -16,6 +19,30 @@ pub struct RepoConfig {
     /// Where the merge queue reads branches: a remote, URL or path. `.` is
     /// this repository.
     pub publish: Option<String>,
+    /// Quick project check a reported commit must pass, run in the worker's
+    /// workspace and shell.
+    pub check: Vec<String>,
+    /// Default 600.
+    pub check_timeout_secs: Option<u64>,
+}
+
+/// Copy `line`, with every number equal to a lane's ordinal (`7`, `0007`)
+/// replaced by the lane name.
+fn mask_ordinals(line: &[u8], ordinals: &BTreeMap<String, u32>, out: &mut Vec<u8>) {
+    if ordinals.is_empty() {
+        return out.extend_from_slice(line);
+    }
+    for run in line.chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit()) {
+        let number = std::str::from_utf8(run).ok().and_then(|n| n.parse::<u32>().ok());
+        match ordinals.iter().find(|(_, n)| Some(**n) == number) {
+            Some((lane, _)) => {
+                out.push(0);
+                out.extend_from_slice(lane.as_bytes());
+                out.push(0);
+            }
+            None => out.extend_from_slice(run),
+        }
+    }
 }
 
 pub struct Repo<'a> {
@@ -26,6 +53,10 @@ pub struct Repo<'a> {
 impl Repo<'_> {
     /// Output of `git args` in `dir`; an error carries stderr.
     fn git_in(&self, dir: &Path, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.raw(dir, args)?).trim().to_string())
+    }
+
+    fn raw(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
@@ -39,14 +70,15 @@ impl Repo<'_> {
         if !out.status.success() {
             bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(out.stdout)
     }
 
     fn git(&self, args: &[&str]) -> Result<String> {
         self.git_in(self.dir, args)
     }
 
-    fn commit(&self, rev: &str) -> Option<String> {
+    /// Full SHA of the commit `rev` names.
+    pub fn commit(&self, rev: &str) -> Option<String> {
         self.git(&["rev-parse", "-q", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")]).ok()
     }
 
@@ -84,11 +116,9 @@ impl Repo<'_> {
         let Some(task) = s.sessions.get(&session).filter(|x| x.role == Role::Worker).map(|x| s.task(x.task)) else {
             return Ok(r);
         };
-        if let Some(ws) = task.workspace.as_ref().map(PathBuf::from).filter(|p| p.is_dir()) {
-            let changes = self.git_in(&ws, &["status", "--porcelain"])?;
-            if !changes.is_empty() {
-                bail!("uncommitted changes in {}; commit or remove them:\n{changes}", ws.display());
-            }
+        let workspace = task.workspace.as_ref().map(PathBuf::from).filter(|p| p.is_dir());
+        if let Some(ws) = &workspace {
+            self.clean(ws)?;
         }
         r.head = self.tip(&r.branch, &r.head).or_else(|_| {
             self.fetch()?;
@@ -103,8 +133,67 @@ impl Repo<'_> {
         let stat = self.git(&["diff", "--numstat", &base, &r.head])?;
         // Binary files count as `-`.
         r.diff_lines = stat.lines().flat_map(|l| l.split('\t').take(2)).filter_map(|n| n.parse::<u32>().ok()).sum();
+        let names = self.raw(self.dir, &["diff", "--name-only", "--no-renames", "-z", &base, &r.head])?;
+        r.files = names.split(|b| *b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned()).collect();
+        r.same_patch = match (&task.head, &task.base) {
+            (Some(head), Some(old)) if *head != r.head => {
+                // An unreadable old commit proves nothing: review again.
+                self.patch(old, head, &task.ordinals).ok() == Some(self.patch(&base, &r.head, &r.ordinals)?)
+            }
+            _ => false,
+        };
         r.base = Some(base);
+        if !self.cfg.check.is_empty() {
+            let ws = workspace.context("[repo] check: the workspace is not on this machine")?;
+            self.project_check(&ws, &r.head)?;
+        }
         Ok(r)
+    }
+
+    fn clean(&self, ws: &Path) -> Result<()> {
+        let changes = self.git_in(ws, &["status", "--porcelain"])?;
+        if !changes.is_empty() {
+            bail!("uncommitted changes in {}; commit or remove them:\n{changes}", ws.display());
+        }
+        Ok(())
+    }
+
+    /// The project's own check on `head`; its output goes to the worker.
+    fn project_check(&self, ws: &Path, head: &str) -> Result<()> {
+        let at = self.git_in(ws, &["rev-parse", "HEAD"])?;
+        if at != head {
+            bail!("{} is at {at}, the report names {head}; check it out", ws.display());
+        }
+        let name = self.cfg.check.join(" ");
+        let secs = self.cfg.check_timeout_secs.unwrap_or(600);
+        let mut child = Command::new(&self.cfg.check[0])
+            .args(&self.cfg.check[1..])
+            .current_dir(ws)
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .with_context(|| format!("run {name}"))?;
+        match driver::wait(&mut child, secs)? {
+            Some(status) if status.success() => self.clean(ws),
+            Some(status) => bail!("`{name}` failed ({status}); fix it, commit and report again"),
+            None => bail!("`{name}` did not finish in {secs}s"),
+        }
+    }
+
+    /// The change from `base` to `head` without what a rebase moves: blob ids
+    /// and hunk positions. Lane ordinals are replaced by their lane.
+    fn patch(&self, base: &str, head: &str, ordinals: &BTreeMap<String, u32>) -> Result<Vec<u8>> {
+        let diff = self.raw(self.dir, &["diff-tree", "-p", "-U3", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", base, head])?;
+        let mut out = Vec::with_capacity(diff.len());
+        // File content is prefixed with ' ', '+' or '-', so these are headers.
+        for line in diff.split_inclusive(|b| *b == b'\n').filter(|l| !l.starts_with(b"index ")) {
+            if line.starts_with(b"@@ ") {
+                out.extend_from_slice(b"@@\n");
+            } else {
+                mask_ordinals(line, ordinals, &mut out);
+            }
+        }
+        Ok(out)
     }
 
     /// Full SHA a verdict is about.

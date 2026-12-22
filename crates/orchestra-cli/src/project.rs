@@ -6,9 +6,11 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 
 const TEMPLATE: &str = include_str!("../../../orchestra.example.toml");
-const ADAPTERS: [(&str, &str); 2] = [
+const ADAPTERS: [(&str, &str); 4] = [
     ("orca", include_str!("../../../adapters/orca/orchestra-orca.sh")),
     ("locktender", include_str!("../../../adapters/locktender/orchestra-locktender.sh")),
+    ("omp", include_str!("../../../adapters/omp/orchestra-omp.sh")),
+    ("host", include_str!("../../../adapters/host/orchestra-host.sh")),
 ];
 
 pub fn init(project: &Path) -> Result<()> {
