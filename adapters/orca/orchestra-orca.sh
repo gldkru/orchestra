@@ -44,6 +44,12 @@ workspace_of() { # <branch>
   orca worktree list --limit 1000 | jq -r --arg b "refs/heads/$1" 'first(.worktrees[] | select(.branch == $b or "refs/heads/" + .branch == $b) | .path) // empty'
 }
 
+checkpoint() { # <workspace>
+  [[ -n $(git -C "$1" status --porcelain) ]] || return 0
+  git -C "$1" add -A
+  git -C "$1" commit -q --no-verify -m "wip: checkpoint" >&2
+}
+
 # Wording of the engine's structured messages.
 render() { # <session>
   jq -r --arg r "$report $1" '
@@ -127,6 +133,8 @@ remove_workspace)
   path=$(field .workspace)
   [[ -d "$path" ]] || exit 0
   branch=$(git -C "$path" symbolic-ref -q --short HEAD || true)
+  # Leftovers of a cancelled task stay on its branch, which Orca keeps.
+  if [[ "$branch" == review/* ]]; then git -C "$path" reset -q --hard && git -C "$path" clean -fdq; else checkpoint "$path"; fi
   orca worktree rm --worktree "path:$path" --delete-branch >/dev/null
   # Orca keeps unmerged branches; a review branch never holds work.
   [[ "$branch" != review/* ]] || git branch -qD "$branch" 2>/dev/null || true
@@ -159,10 +167,7 @@ stop_session)
   path=$(terminals | jq -r --arg h "$handle" 'first(.terminals[] | select(.handle == $h) | .worktreePath) // empty')
   [[ -n "$path" ]] || exit 0
   orca terminal close --terminal "$handle" --tab >/dev/null
-  if [[ $(field .checkpoint) == true && -n $(git -C "$path" status --porcelain) ]]; then
-    git -C "$path" add -A
-    git -C "$path" commit -q --no-verify -m "wip: checkpoint" >&2
-  fi
+  [[ $(field .checkpoint) != true ]] || checkpoint "$path"
   ;;
 *)
   echo "unsupported op $ORCHESTRA_OP" >&2

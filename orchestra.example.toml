@@ -7,7 +7,7 @@
 priorities = ["p0", "fast", "p1", "p2", "p3"]
 base_ref = "main"
 branch_prefix = "task/"
-stall_secs = 1800             # silence -> nudge; silence again -> lost
+stall_secs = 600              # silence -> nudge; silence again -> lost
 max_attempts = 3              # worker starts before escalation
 max_returns = 2               # review returns before escalation
 max_rejections = 3            # merge-queue rejections before escalation
@@ -19,65 +19,53 @@ queue_silent_secs = 7200
 stop_worker_on_enqueue = true
 evidence_tiers = ["M", "L"]
 
-# Capacity domains. Idle sessions hold RAM (max_sessions); only active ones
-# burn CPU and tokens (max_active).
+# Where sessions run and how many. `max_active` counts sessions that work now,
+# `max_sessions` also those that wait for a review or an answer. Reviews have
+# a pool of their own, so a worker never waits for a slot its review needs.
 [[pools]]
-name = "worker-host"
-max_sessions = 10
-max_active = 6
-capabilities = ["rust", "postgres", "docker"]
-
-[[pools]]
-name = "laptop"
-max_sessions = 2
+name = "workers"
+max_sessions = 3
 max_active = 1
-capabilities = ["gui"]
 
+[[pools]]
+name = "reviewers"
+max_sessions = 1
+max_active = 1
+
+# Who does the work. Agent and model of a profile: ORCA_* in [env] below.
 [[profiles]]
 name = "builder"
-pool = "worker-host"
-provider = "model-a"
+pool = "workers"
+provider = "models"
 escalate_to = "builder-strong"
 
 [[profiles]]
 name = "builder-strong"
-pool = "worker-host"
-provider = "model-b"
-
-[[profiles]]
-name = "designer"
-pool = "laptop"
-provider = "model-b"
+pool = "workers"
+provider = "models"
 
 [[profiles]]
 name = "reviewer"
-pool = "worker-host"
-provider = "model-b"
+pool = "reviewers"
+provider = "models"
 
+# Limit per model provider; a rate limit pauses all its profiles.
 [[providers]]
-name = "model-a"
-max_active = 6
-
-[[providers]]
-name = "model-b"
+name = "models"
 max_active = 3
 
 [routing]
 default = "builder"
-rules = [{ kind = "ui", profile = "designer" }, { tier = "L", profile = "builder-strong" }]
+rules = [{ tier = "L", profile = "builder-strong" }]
 
 [review]
 M = "reviewer"
 L = "reviewer"
 
-# Serialized resources. Ordinal lanes hand out numbers in landing order.
-[[lanes]]
-name = "migration"
-next = 42
-
-[[lanes]]
-name = "adr"
-next = 17
+# Serialized numbers (migrations, ADRs), handed out in landing order.
+# [[lanes]]
+# name = "migration"
+# next = 1
 
 # Shared rules are referenced by path, never pasted into briefs.
 [brief]

@@ -325,3 +325,14 @@ fn a_closed_terminal_ends_the_session() {
     ok(orca.command(&p, &["adapter", "orca", "sync"]).output().unwrap());
     assert_eq!(p.status()["tasks"][0]["attempt"], 1, "restarted instead of waiting for a stall");
 }
+
+#[test]
+fn removing_a_workspace_keeps_uncommitted_work_on_the_branch() {
+    let (p, orca) = (Project::new(""), Orca::new());
+    orca.says("worktree-rm", json!({"ok": true, "result": {}}));
+    p.git(p.dir(), &["config", "user.name", "t"]);
+    p.git(p.dir(), &["config", "user.email", "t@t"]);
+    std::fs::write(p.worktree().join("draft"), "").unwrap();
+    ok(orca.effect(&p, json!({"id": 5, "op": "remove_workspace", "task": "a", "workspace": p.worktree()})));
+    assert_eq!(p.git(p.dir(), &["show", "--format=%s", "--name-only", "task/a"]), "wip: checkpoint\n\ndraft");
+}

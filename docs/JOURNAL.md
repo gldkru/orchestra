@@ -9,7 +9,7 @@
   somebody is needed, no daemon. Adapters ship in the binary: Orca (sessions
   on this machine), Locktender (merge queue).
 - Tests: analytic 6, protocol 18, stochastic 4, golden 3, runtime 5,
-  locktender adapter 5, run and Orca adapter 9.
+  locktender adapter 5, run and Orca adapter 10.
 - Engine speed (`sim --bench`, loaded 16-core host): 65k events/s at 100
   tasks, 12k at 1000, 25k on a 2000-task DAG.
 - Next: real backlogs with more than one worker at a time.
