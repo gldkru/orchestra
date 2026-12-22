@@ -7,7 +7,9 @@ All notable changes are documented here. The project follows [Semantic Versionin
 - **`orchestra revise <task> "<what changed>"`** sends a changed brief to a task under way. Its work is kept, and reviewed and approved again.
 - **`orchestra sim --stats <file>`** simulates with the durations and failure rates of your own project, taken from `orchestra --json stats`. It needs 20 samples per value and says which values it took. Waiting for a merge by hand is not taken for time in the merge queue.
 - **`orchestra queue --help`** describes each signal and option.
+- **`orchestra --version`** names the commit it was built from.
 - **`orchestra run`** no longer returns while tasks wait for a loaded machine. Before, nothing noticed that the machine had recovered.
+- **The `omp` poll** no longer misses a session file now and then, and with it a cost or a rate limit until the next poll.
 - **`orchestra stats`** counts the wait for a merge by hand as waiting for a person, and the board says when a task waits for its hand-over to the merge queue. Merges finished before the upgrade are not counted.
 
 ## [0.2.0] - 2026-12-22

@@ -30,9 +30,9 @@ files_of() {
     for f in "$dir"/*.jsonl; do
       # The name of another path can be the same; an earlier task may have
       # used this one.
-      head -n 5 "$f" | jq -Rne --arg ws "$ws" --argjson since "$since" '
-        first(inputs | fromjson? | select(.type == "session"))
-        | .cwd == $ws and (.timestamp | sub("\\.[0-9]+"; "") | fromdate) >= $since' >/dev/null || continue
+      jq -Rne --arg ws "$ws" --argjson since "$since" '
+        first(limit(5; inputs) | fromjson? | select(.type == "session"))
+        | .cwd == $ws and (.timestamp | sub("\\.[0-9]+"; "") | fromdate) >= $since' "$f" >/dev/null || continue
       printf '%s\0' "$f" "${f%.jsonl}"/**/*.jsonl
     done
   done
