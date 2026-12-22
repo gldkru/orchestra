@@ -141,6 +141,9 @@ pub struct StatsView<'a> {
     /// Of these, waiting for an answer, an approval, a decision or, where
     /// `enqueue` is done by hand, the merge.
     pub waiting_for_person: Ts,
+    /// Of `Enqueued`, the wait until `enqueue` was confirmed: with a merge by
+    /// hand, the wait for the person.
+    pub handover_secs: Ts,
     pub profiles: &'a std::collections::BTreeMap<String, Tally>,
 }
 
@@ -166,6 +169,7 @@ pub fn stats(s: &State, now: Ts) -> StatsView<'_> {
         lead_p50: (!leads.is_empty()).then(|| leads[(leads.len() - 1) / 2]),
         cents: s.tasks.iter().map(Task::cost).sum(),
         waiting_for_person: handover + [Phase::WaitingAnswer, Phase::AwaitingHuman, Phase::Escalated].iter().filter_map(|p| phases.get(p)).sum::<Ts>(),
+        handover_secs: handover,
         phases,
         profiles: &s.tally,
     }

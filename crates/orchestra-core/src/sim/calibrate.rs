@@ -17,6 +17,10 @@ pub const MIN_SAMPLES: u64 = 20;
 pub struct Stats {
     pub phases: BTreeMap<Phase, Ts>,
     pub profiles: BTreeMap<String, Tally>,
+    /// Part of `Enqueued` that is not the merge queue's time. `None` in
+    /// statistics written before the field existed.
+    #[serde(default)]
+    pub handover_secs: Option<Ts>,
 }
 
 /// What became of one group of behavior keys.
@@ -86,11 +90,13 @@ fn enough(samples: u64, what: &str) -> Result<u64, String> {
     if samples < MIN_SAMPLES { Err(format!("{samples} {what}, {MIN_SAMPLES} needed")) } else { Ok(samples) }
 }
 
-/// Mean length of a stay in `phase`, rounded.
-fn mean(stats: &Stats, phase: Phase, stays: u64, what: &str) -> Result<u64, String> {
+/// Mean length of a stay in `phase`, rounded, without the `handover` seconds
+/// of the phase that were spent waiting to hand over.
+fn mean(stats: &Stats, phase: Phase, handover: Ts, stays: u64, what: &str) -> Result<u64, String> {
     let stays = enough(stays, what)?;
     match stats.phases.get(&phase) {
-        Some(&secs) if secs > 0 => Ok((secs + stays / 2) / stays),
+        Some(&secs) if secs > handover => Ok((secs - handover + stays / 2) / stays),
+        Some(&secs) if secs > 0 => Err(format!("nothing left of {secs} s in {phase:?} after {handover} s of hand-over")),
         _ => Err(format!("no time recorded in {phase:?}")),
     }
 }
@@ -128,7 +134,7 @@ pub fn calibrate(stats: &Stats, cfg: &Config, base: &Behavior) -> Calibration {
 
     put(
         &["work_secs", "work_jitter_secs", "rework_secs"],
-        split().and_then(|()| mean(stats, Phase::Running, work_stays, "work stays")).map(|m| {
+        split().and_then(|()| mean(stats, Phase::Running, 0, work_stays, "work stays")).map(|m| {
             // The spread of the scenario stays, centred on the measured mean.
             b.work_jitter_secs = b.work_jitter_secs.min(2 * m);
             b.work_secs = m - b.work_jitter_secs / 2;
@@ -138,16 +144,20 @@ pub fn calibrate(stats: &Stats, cfg: &Config, base: &Behavior) -> Calibration {
     );
     put(
         &["review_secs"],
-        split().and_then(|()| mean(stats, Phase::InReview, reviews, "reviews")).map(|m| {
+        split().and_then(|()| mean(stats, Phase::InReview, 0, reviews, "reviews")).map(|m| {
             b.review_secs = m;
             format!("review_secs = {m}: mean of {reviews} reviews")
         }),
     );
     put(
         &["queue_secs"],
-        mean(stats, Phase::Enqueued, attempts, "merge attempts").map(|m| {
+        mean(stats, Phase::Enqueued, stats.handover_secs.unwrap_or(0), attempts, "merge attempts").map(|m| {
             b.queue_secs = m;
-            format!("queue_secs = {m}: mean of {attempts} merge attempts")
+            let handover = match stats.handover_secs {
+                Some(secs) => format!("without {secs} s of hand-over"),
+                None => "merges by hand may be included: the statistics have no handover_secs".into(),
+            };
+            format!("queue_secs = {m}: mean of {attempts} merge attempts, {handover}")
         }),
     );
     let lost = worker.lost + reviewer.lost;
@@ -190,7 +200,7 @@ mod tests {
     }
 
     fn stats(phases: &[(Phase, Ts)], profiles: &[(&str, Tally)]) -> Stats {
-        Stats { phases: phases.iter().copied().collect(), profiles: profiles.iter().map(|(n, t)| (n.to_string(), t.clone())).collect() }
+        Stats { phases: phases.iter().copied().collect(), profiles: profiles.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), handover_secs: None }
     }
 
     fn taken(c: &Calibration) -> Vec<&'static str> {
@@ -221,6 +231,39 @@ mod tests {
         };
         assert_eq!(c.behavior, want);
         assert!(c.findings.iter().all(|f| f.taken), "{:?}", c.findings);
+    }
+
+    /// The `queue_secs` finding of 40 merge attempts with 8000 s in `Enqueued`.
+    fn queue(handover_secs: Option<Ts>) -> (u64, Finding) {
+        let s = Stats { handover_secs, ..stats(&[(Phase::Enqueued, 8_000)], &[("w", tally(40, 0, 0, 10, 30))]) };
+        let c = calibrate(&s, &cfg(), &Behavior::default());
+        let finding = c.findings.into_iter().find(|f| f.keys == ["queue_secs"]).unwrap();
+        (c.behavior.queue_secs, finding)
+    }
+
+    #[test]
+    fn hand_over_time_is_not_queue_time() {
+        let (secs, f) = queue(Some(6_000));
+        assert_eq!((secs, f.taken), (50, true));
+        assert_eq!(f.note, "queue_secs = 50: mean of 40 merge attempts, without 6000 s of hand-over");
+    }
+
+    #[test]
+    fn statistics_without_hand_over_time_say_what_may_be_included() {
+        let old: Stats = serde_json::from_str(r#"{"phases":{},"profiles":{}}"#).unwrap();
+        assert_eq!(old.handover_secs, None);
+        let (secs, f) = queue(None);
+        assert_eq!((secs, f.taken), (200, true));
+        assert!(f.note.contains("merges by hand may be included"), "{}", f.note);
+    }
+
+    #[test]
+    fn nothing_left_after_hand_over_keeps_queue_secs() {
+        for handover in [8_000, 9_000] {
+            let (secs, f) = queue(Some(handover));
+            assert_eq!((secs, f.taken), (Behavior::default().queue_secs, false));
+            assert_eq!(f.note, format!("nothing left of 8000 s in Enqueued after {handover} s of hand-over"));
+        }
     }
 
     #[test]

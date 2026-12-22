@@ -704,6 +704,7 @@ fn a_merge_by_hand_counts_as_waiting_for_a_person() {
     h.t = t1 + 29;
     h.send(Event::EffectOk { effect: second, handle: None }).unwrap();
     assert_eq!(waited(&h, t1 + 5000), 130, "the queue's own time does not count");
+    assert_eq!(view::stats(&h.s, t1 + 5000).handover_secs, 130);
 }
 
 #[test]
