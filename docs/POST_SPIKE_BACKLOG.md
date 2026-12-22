@@ -16,9 +16,9 @@ it addresses.
    versus 65k at n = 100; admission scans every queued task per batch.
    Index ready tasks by blocking reason (dependency, claim, pool) to make
    admission O(changed).
-7. **Event log compaction**: archive events older than the snapshot.
-8. **Host isolation, toolchain drift, shared caches** (C-F40, C-F43,
+5. **Event log compaction**: archive events older than the snapshot.
+6. **Host isolation, toolchain drift, shared caches** (C-F40, C-F43,
    W-F32): out of engine scope; a `host_check` effect before admission per
    pool could gate them.
-9. **Project hygiene classes** (C-F45, W-F17, W-F18, W-F23, W-F35): rules in
+7. **Project hygiene classes** (C-F45, W-F17, W-F18, W-F23, W-F35): rules in
    the brief includes; not engine work.
