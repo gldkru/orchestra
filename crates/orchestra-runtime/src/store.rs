@@ -5,7 +5,9 @@
 use anyhow::{Context, Result, bail};
 use orchestra_core::{Config, Event, Outcome, Outgoing, State, Ts, admit, apply};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::fs::{File, TryLockError};
+use std::io::{ErrorKind, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -39,11 +41,17 @@ pub struct Submitted {
 
 pub struct Store {
     conn: Connection,
+    /// This process's policy. It decides unless another process's `run` is
+    /// active (RFC 0004 §1.3).
     cfg: Config,
     state: State,
     /// Last event the cached state covers; -1 = nothing loaded.
     seq: i64,
-    /// `(old, new)` policy fingerprints when this open switched policy.
+    /// The file `run` locks, beside the database.
+    run_lock: PathBuf,
+    /// This process holds that lock.
+    running: bool,
+    /// `(old, new)` fingerprints when this store switched the recorded policy.
     pub policy_change: Option<(String, String)>,
 }
 
@@ -55,23 +63,94 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
         let state = State::new(&cfg);
-        let mut store = Store { conn, cfg, state, seq: -1, policy_change: None };
+        let run_lock = path.with_extension("run");
+        let mut store = Store { conn, cfg, state, seq: -1, run_lock, running: false, policy_change: None };
         store.refresh()?;
-        let new = fingerprint(&serde_json::to_string(&store.cfg)?);
-        let old = store.meta("policy")?;
-        if old.as_deref() != Some(new.as_str()) {
-            store.set_meta("policy", &new)?;
-            store.policy_change = old.map(|old| (old, new));
-        }
         Ok(store)
+    }
+
+    /// Become the project's `run`: take its lock, which lasts as long as the
+    /// returned file, and record this policy. Fails if another one is active.
+    pub fn start_run(&mut self) -> Result<File> {
+        self.locked(|s| {
+            let path = &s.run_lock;
+            let mut f = File::options().create(true).truncate(false).read(true).write(true).open(path).with_context(|| format!("open {}", path.display()))?;
+            match f.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    let mut pid = String::new();
+                    f.read_to_string(&mut pid)?;
+                    bail!("`orchestra run` is already active here (pid {}); it returns when someone is needed", pid.trim());
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+            f.set_len(0)?;
+            f.rewind()?;
+            write!(f, "{}", std::process::id())?;
+            s.record_policy()?;
+            s.running = true;
+            Ok(f)
+        })
+    }
+
+    /// The active `run` reloaded its config.
+    pub fn switch_policy(&mut self, cfg: Config) -> Result<()> {
+        self.cfg = cfg;
+        self.locked(Self::record_policy)
     }
 
     pub fn state(&self) -> &State {
         &self.state
     }
 
-    pub fn config(&self) -> &Config {
-        &self.cfg
+    /// The policy a command of this process is decided under. Records nothing.
+    pub fn policy(&mut self) -> Result<Config> {
+        self.locked(|s| Ok(s.other_run()?.flatten().unwrap_or_else(|| s.cfg.clone())))
+    }
+
+    /// `Some` while another process's `run` is active, holding the recorded
+    /// policy if this one has to follow it. Call inside `locked`: `start_run`
+    /// takes the lock there too, so the test cannot make it fail.
+    fn other_run(&self) -> Result<Option<Option<Config>>> {
+        if self.running {
+            return Ok(None);
+        }
+        let file = match File::open(&self.run_lock) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("open {}", self.run_lock.display())),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(None),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        if self.meta("policy")? == Some(fingerprint(&serde_json::to_string(&self.cfg)?)) {
+            return Ok(Some(None));
+        }
+        Ok(Some(match self.meta("policy_json")?.map(|json| serde_json::from_str(&json)) {
+            Some(Ok(recorded)) => Some(recorded),
+            Some(Err(e)) => {
+                eprintln!("the policy of the active `run` is from another orchestra version ({e}); using this one's");
+                None
+            }
+            // A `run` of a version that recorded the fingerprint only.
+            None => None,
+        }))
+    }
+
+    fn record_policy(&mut self) -> Result<()> {
+        let json = serde_json::to_string(&self.cfg)?;
+        let new = fingerprint(&json);
+        let old = self.meta("policy")?;
+        if old.as_deref() != Some(new.as_str()) || self.meta("policy_json")?.is_none() {
+            self.set_meta("policy", &new)?;
+            self.set_meta("policy_json", &json)?;
+        }
+        if let Some(old) = old.filter(|old| *old != new) {
+            self.policy_change = Some((old, new));
+        }
+        Ok(())
     }
 
     fn last_seq(&self) -> Result<i64> {
@@ -127,11 +206,21 @@ impl Store {
     }
 
     fn submit_locked(&mut self, now: Ts, events: &[Event]) -> Result<Submitted> {
+        let recorded = match self.other_run()? {
+            Some(recorded) => recorded,
+            None => {
+                if !self.running {
+                    self.record_policy()?;
+                }
+                None
+            }
+        };
+        let cfg = recorded.as_ref().unwrap_or(&self.cfg);
         let mut results = Vec::with_capacity(events.len());
         let mut effects = Vec::new();
         let mut logged = Vec::new();
         for ev in events {
-            match apply(&mut self.state, &self.cfg, now, ev) {
+            match apply(&mut self.state, cfg, now, ev) {
                 Ok(Outcome { effects: e, notes }) => {
                     effects.extend(e);
                     logged.push(ev);
@@ -140,10 +229,12 @@ impl Store {
                 Err(e) => results.push(Err(e)),
             }
         }
-        // Admission is a function of state and clock; with nothing accepted
-        // neither moved, so it yields nothing and needs no log entry.
-        effects.extend(admit(&mut self.state, &self.cfg).effects);
+        // With nothing accepted the state is not written, so admission must
+        // not move it, not even under a policy that just changed.
         let n = logged.len();
+        if n > 0 {
+            effects.extend(admit(&mut self.state, cfg).effects);
+        }
         for (i, ev) in logged.into_iter().enumerate() {
             // The admission ran after the last event of the batch.
             let do_admit = i + 1 == n;

@@ -303,6 +303,44 @@ fn a_config_edit_applies_to_a_running_run_and_a_broken_one_does_not() {
     }
 }
 
+#[test]
+fn a_report_between_an_edit_and_the_reload_is_decided_by_the_running_policy() {
+    // The poll keeps `run` inside one round, so it cannot reload yet.
+    let base = "[handles.enqueue]\ncmd = [\"true\"]\n[[polls]]\ncmd = [\"sh\", \"-c\", \"touch polling; while [ ! -e go ]; do sleep 0.02; done\"]\n";
+    let p = Project::new("[handles.enqueue]\ncmd = [\"true\"]\n");
+    p.config(base);
+    let mut run = start(&p);
+    let mut log = std::io::BufReader::new(run.0.stderr.take().unwrap()).lines();
+    let since = Instant::now();
+    while !p.dir().join("polling").exists() {
+        assert!(since.elapsed() < Duration::from_secs(20), "the poll never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Under the new policy this report, without evidence, is not enough.
+    p.config(&format!("{base}[engine]\nevidence_tiers = [\"S\"]\n"));
+    p.done(&p.commit("work\n")).unwrap();
+    assert_eq!(p.status()["tasks"][0]["phase"], "Enqueued");
+    // `run` itself still switches, once it gets to read the edit.
+    std::fs::write(p.dir().join("go"), "").unwrap();
+    assert!(log.any(|l| l.unwrap().contains("policy changed")));
+}
+
+#[test]
+fn without_a_run_a_command_switches_the_policy_and_a_read_does_not() {
+    let p = Project::new("");
+    // The lock file of a finished `run` stays behind.
+    assert!(p.dir().join(".orchestra/state.run").exists());
+    p.config("[review]\nS = \"w\"\n");
+    for read in ["status", "board", "stats", "effects"] {
+        let o = ok(p.orchestra(p.dir(), &[read]));
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("policy changed"), "{read}");
+    }
+    let tick = ok(p.orchestra(p.dir(), &["tick"]));
+    assert!(String::from_utf8_lossy(&tick.stderr).contains("policy changed"), "reads recorded nothing before");
+    p.done(&p.commit("work\n")).unwrap();
+    assert_eq!(p.status()["tasks"][0]["phase"], "InReview");
+}
+
 /// `orchestra adapter orca` against a fake Orca that answers from files and
 /// logs its calls.
 struct Orca(tempfile::TempDir);

@@ -240,7 +240,7 @@ fn main() -> Result<()> {
                 None => ("done", Event::EffectOk { effect, handle }),
             };
             let r = store.settle(now(), effect, status, fail.as_deref(), Some(ev))?;
-            return finish(&fc, &store, r.map(|s| vec![(s.results, s.effects)]).unwrap_or_default(), cli.json);
+            return finish(&fc, &mut store, r.map(|s| vec![(s.results, s.effects)]).unwrap_or_default(), cli.json);
         }
         Cmd::Run { once } => return run::run(fc, store, once, cli.json),
         Cmd::Event => {
@@ -251,7 +251,7 @@ fn main() -> Result<()> {
                 .map(|l| Ok(serde_json::from_str(&l?)?))
                 .collect::<Result<_>>()?;
             let s = store.submit(now(), &events)?;
-            return finish(&fc, &store, vec![(s.results, s.effects)], cli.json);
+            return finish(&fc, &mut store, vec![(s.results, s.effects)], cli.json);
         }
         Cmd::Add { file } => {
             #[derive(serde::Deserialize)]
@@ -289,7 +289,7 @@ fn main() -> Result<()> {
         Cmd::Release { name } => Event::Release { name },
         Cmd::Report { what, session } => {
             let ev = report_event(what, session.context("--session or ORCHESTRA_SESSION is required")?)?;
-            check_report(&fc, store.state(), ev)?
+            check_report(&fc, &mut store, ev)?
         }
         Cmd::Queue { what } => match what {
             QueueSignal::Landed { branch, head, main } => Event::Landed { branch, head: full_sha(&fc, head), main },
@@ -310,7 +310,7 @@ fn main() -> Result<()> {
     };
     let s = store.submit(now(), &[event])?;
     let refused = s.results.iter().find_map(|r| r.as_ref().err().cloned());
-    finish(&fc, &store, vec![(s.results, s.effects)], cli.json)?;
+    finish(&fc, &mut store, vec![(s.results, s.effects)], cli.json)?;
     match refused {
         Some(e) => bail!(e),
         None => Ok(()),
@@ -354,7 +354,10 @@ fn report_event(what: Report, session: SessionId) -> Result<Event> {
 type Batch = (Vec<Result<Vec<String>, String>>, Vec<Outgoing>);
 
 /// Print what happened and refresh the board file.
-fn finish(fc: &FileConfig, store: &Store, batches: Vec<Batch>, json: bool) -> Result<()> {
+fn finish(fc: &FileConfig, store: &mut Store, batches: Vec<Batch>, json: bool) -> Result<()> {
+    if let Some((old, new)) = store.policy_change.take() {
+        eprintln!("policy changed: {old} -> {new}; in-flight tasks follow the new policy");
+    }
     for (results, effects) in batches {
         for r in &results {
             match r {
@@ -398,11 +401,7 @@ fn open_store(fc: &FileConfig) -> Result<Store> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let store = Store::open(&db, fc.engine.clone())?;
-    if let Some((old, new)) = &store.policy_change {
-        eprintln!("policy changed: {old} -> {new}; in-flight tasks follow the new policy");
-    }
-    Ok(store)
+    Store::open(&db, fc.engine.clone())
 }
 
 /// The engine compares heads as text; a person may type a short one.
@@ -411,10 +410,13 @@ fn full_sha(fc: &FileConfig, head: String) -> String {
 }
 
 /// What git can tell about a report, before the engine sees it.
-fn check_report(fc: &FileConfig, s: &State, ev: Event) -> Result<Event> {
+fn check_report(fc: &FileConfig, store: &mut Store, ev: Event) -> Result<Event> {
     let Some(repo) = fc.git() else { return Ok(ev) };
     Ok(match ev {
-        Event::Done { session, report } => Event::Done { session, report: repo.check_done(s, &fc.engine.engine.base_ref, session, report)? },
+        Event::Done { session, report } => {
+            let base_ref = store.policy()?.engine.base_ref;
+            Event::Done { session, report: repo.check_done(store.state(), &base_ref, session, report)? }
+        }
         Event::Verdict { session, head, verdict } => Event::Verdict { session, head: repo.check_reviewed(head)?, verdict },
         ev => ev,
     })

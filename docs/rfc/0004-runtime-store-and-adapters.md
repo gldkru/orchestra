@@ -12,7 +12,7 @@ process (CLI calls from agents, `orchestra run`, the coordinator).
 | `snapshot(seq, json)` | The current `State` and the last event it covers. |
 | `events(seq, at, admit, json)` | Append-only log of *accepted* events with their timestamp, for audit; `admit` marks the last event of a batch, after which admission ran. |
 | `outbox(id, op, task, json, status, attempts, next_at, lease_until, error)` | Every emitted effect, keyed by effect id. |
-| `meta(key, value)` | Policy fingerprint, what `run` has already reported. |
+| `meta(key, value)` | The recorded policy (JSON) and its fingerprint, what `run` has already reported. |
 
 ### 1.1 One transaction per batch
 
@@ -20,7 +20,7 @@ process (CLI calls from agents, `orchestra run`, the coordinator).
 
 1. load the state again if another process has changed it;
 2. `apply` each event; refused commands are reported and not logged;
-3. `admit` once;
+3. `admit` once, if an event was accepted;
 4. append accepted events, insert effects into the outbox, write the state;
 5. commit.
 
@@ -29,9 +29,10 @@ There is no window in which an effect exists without the event that caused
 it, or the reverse. A crash at any point leaves the previous consistent
 state.
 
-A batch with no accepted event is not logged: `apply` restores the clock
-on a refused command, and `admit` is idempotent at a fixpoint, so it emits
-nothing.
+A batch with no accepted event is not logged and not admitted: `apply`
+restores the clock on a refused command, and a policy that changed in
+between applies from the next accepted event, whose batch also writes the
+state.
 
 ### 1.2 No replay
 
@@ -48,8 +49,26 @@ ahead of its state is refused, with the way to upgrade it.
 ### 1.3 Policy changes
 
 A changed policy (FNV-1a fingerprint of its JSON) applies to in-flight tasks
-from the next event on; the CLI prints the change. No workflow versioning is
-needed because tasks carry data, not code.
+from the next event on. No workflow versioning is needed because tasks carry
+data, not code.
+
+The database records the policy that decides, and one process at a time may
+switch it:
+
+- While a `run` holds the project's lock (§2.1), only that `run` records a
+  policy: when it starts, and when it reloads an edited config. A CLI call
+  that changes state and has another fingerprint decides under the recorded
+  policy. It is never refused for the difference: a worker's report must not
+  be lost because somebody is editing the config.
+- Without an active `run`, a CLI call that changes state records its own
+  policy and prints the change.
+- Reads (`status`, `board`, `stats`, `effects`) record nothing.
+
+The choice is made inside the batch's transaction. Only the engine policy is
+recorded: `[runtime]`, `[repo]` and the adapters of a CLI call come from the
+file it read, so that file must still parse. If the recorded JSON was written
+by an orchestra whose policy this one cannot read, the call uses its own
+policy, says so and records nothing.
 
 ## 2. Outbox execution
 
@@ -90,14 +109,19 @@ service. After a round with nothing to do it returns if
   the merge queue, no cooldown.
 
 It prints each open item with the command that settles it. A decision that
-waits for a person does not end the next `run` again. A file lock allows one
-`run` per project; SIGINT and SIGTERM end it after the round in progress.
+waits for a person does not end the next `run` again. A file lock beside the
+database allows one `run` per project and goes with the process, so a killed
+`run` leaves nothing behind. Taking the lock and testing it both happen
+inside a write transaction (§1.1), so a test never makes a starting `run`
+fail. SIGINT and SIGTERM end `run` after the round in progress.
 
 After each drain it runs every due `[[polls]]` command (`every_secs`,
 default 30): for systems that do not push results. A failed poll is logged
 and repeated. Polls run one at a time and hold up the loop, so
 `timeout_secs` defaults to 60. An edited config applies once two rounds saw
-the same text; a broken one is logged and the running config stays.
+the same text; a broken one is logged and the running config stays. Until
+then the old policy decides everywhere (§1.3). `[runtime] db` is the one
+setting a running `run` does not reload.
 
 ### 2.2 Project layout
 

@@ -112,9 +112,24 @@ fn a_policy_change_keeps_the_state() {
     store.submit(1, &[Event::AddTasks { tasks: vec![task("a", Tier::S), task("b", Tier::S), task("c", Tier::S)] }]).unwrap();
     let before = store.state().clone();
     drop(store);
-    let (_, store) = open(dir.path(), "[engine]\nstall_secs = 60\n");
-    assert!(store.policy_change.is_some());
+    let (_, mut store) = open(dir.path(), "[engine]\nstall_secs = 60\n");
+    assert!(store.policy_change.is_none(), "opening records nothing");
     assert_eq!(store.state(), &before);
+    store.submit(2, &[Event::Tick]).unwrap();
+    assert!(store.policy_change.is_some());
+}
+
+/// A refused command writes no state, so it must not admit under a policy
+/// that has just made room.
+#[test]
+fn a_refused_command_after_a_policy_change_admits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut store) = open(dir.path(), "[[providers]]\nname = \"\"\nmax_active = 1\n");
+    store.submit(1, &[Event::AddTasks { tasks: vec![task("a", Tier::S), task("b", Tier::S)] }]).unwrap();
+    let (_, mut store) = open(dir.path(), "");
+    let refused = store.submit(2, &[Event::Cancel { task: "nobody".into() }]).unwrap();
+    assert!(refused.results[0].is_err() && refused.effects.is_empty());
+    assert!(!store.submit(3, &[Event::Tick]).unwrap().effects.is_empty());
 }
 
 #[test]

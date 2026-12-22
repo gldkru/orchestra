@@ -4,14 +4,11 @@
 //! when somebody has to act, which wakes that agent. State is on disk, so
 //! reports that arrive in between are picked up by the next `run`.
 
-use crate::{finish, open_store, write_board};
-use anyhow::{Context, Result, bail};
+use crate::{finish, write_board};
+use anyhow::Result;
 use orchestra_core::{DecisionKind, Event, view};
 use orchestra_runtime::driver::{self, Outcome};
 use orchestra_runtime::{FileConfig, Store, executor, now};
-use std::fs::File;
-use std::io::{Read, Seek, Write};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Newest decision and manual effect already handed to a caller of `run`.
@@ -23,25 +20,8 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-/// One `run` per project. The lock goes with the process, so a killed one
-/// leaves nothing to clean up.
-fn lock(fc: &FileConfig) -> Result<File> {
-    let path = fc.resolve(&fc.runtime.db).with_extension("run");
-    let mut f = File::options().create(true).truncate(false).read(true).write(true).open(&path).with_context(|| format!("open {}", path.display()))?;
-    // SAFETY: plain syscall on a descriptor we own.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let mut pid = String::new();
-        f.read_to_string(&mut pid)?;
-        bail!("`orchestra run` is already active here (pid {}); it returns when someone is needed", pid.trim());
-    }
-    f.set_len(0)?;
-    f.rewind()?;
-    write!(f, "{}", std::process::id())?;
-    Ok(f)
-}
-
 pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Result<()> {
-    let _lock = lock(&fc)?;
+    let _lock = store.start_run()?;
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: the handler only stores to an atomic. The round in progress
         // finishes, so no effect is left half recorded.
@@ -52,7 +32,7 @@ pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Resu
     let mut edited = None;
     loop {
         if let Some(new) = reload(&fc, &mut edited) {
-            store = open_store(&new)?;
+            store.switch_policy(new.engine.clone())?;
             next_tick = 0;
             next_poll = vec![0; new.polls.len()];
             fc = new;
@@ -60,7 +40,7 @@ pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Resu
         let t = now();
         if t >= next_tick {
             let s = store.submit(t, &[Event::Tick])?;
-            finish(&fc, &store, vec![(s.results, s.effects)], json)?;
+            finish(&fc, &mut store, vec![(s.results, s.effects)], json)?;
             next_tick = t + fc.runtime.tick_secs;
         }
         let d = executor::drain(&mut store, &fc, now())?;
@@ -140,8 +120,8 @@ fn hand_over(store: &Store) -> Result<bool> {
     Ok(true)
 }
 
-/// The config after an edit, so `run` and one-shot commands follow the same
-/// policy. An edit counts once two rounds read the same text (`edited`,
+/// The config after an edit. Until `run` applies it, one-shot commands follow
+/// the recorded policy too. An edit counts once two rounds read the same text (`edited`,
 /// with whether it was tried: the file may be half written). A broken file is reported once and the
 /// running config stays.
 fn reload(fc: &FileConfig, edited: &mut Option<(String, bool)>) -> Option<FileConfig> {
