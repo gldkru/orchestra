@@ -212,7 +212,7 @@ and `p_return` are kept.
 |---|---|---|
 | `work_secs`, `work_jitter_secs`, `rework_secs` | `Running` / work stays | work stays: max(worker sessions, landed + returned + rejected + lost) |
 | `review_secs` | `InReview` / reviewer sessions | reviewer sessions |
-| `queue_secs` | `Enqueued` / merge attempts | landed + rejected |
+| `queue_secs` | (`Enqueued` − `handover_secs`) / merge attempts | landed + rejected |
 | `p_exit` | lost / (work stays + reviewer sessions) | that sum |
 | `p_return` | returned / verdicts | reviewer sessions not lost |
 | `p_checks` | rejected / merge attempts | landed + rejected |
@@ -243,8 +243,11 @@ What the counters cannot tell apart, and what is done about it:
   before the queue and tasks dequeued with their parent add stays that no
   counter shows, so durations lean long. Open stays are included up to the
   time of `stats`.
-- **`Enqueued`** includes the wait for a merge by hand: it is the queue
-  latency of that project.
+- **`Enqueued`** includes the wait until `enqueue` is confirmed, which with a
+  merge by hand is the wait for a person (RFC 0002 §7.2). `stats` reports it
+  as `handover_secs`, and it is subtracted: it is not queue latency. If
+  nothing is left, `queue_secs` is kept. Statistics without the field have
+  nothing subtracted, and the note says merges by hand may be included.
 
 Every other key (questions, blocks, dirty reports, coordinator time, …) has
 no counter and keeps the scenario's value.
