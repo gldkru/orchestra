@@ -25,7 +25,7 @@ deterministic engine; the LLM coordinator keeps only judgment calls
 ## 2. Non-goals
 
 - Not a merge queue. Landing, batching, bisection and flake quarantine stay
-  in the merge queue (e.g. Pull Forge); orchestra enqueues approved heads and
+  in the merge queue (e.g. Locktender); orchestra enqueues approved heads and
   listens to its verdicts.
 - Not an agent runtime. Starting terminals, models and worktrees is an
   adapter concern.
@@ -64,7 +64,7 @@ deterministic engine; the LLM coordinator keeps only judgment calls
 | `orchestra-cli` | `orchestra` binary: commands, daemon loop, `sim`. | core, runtime, clap |
 
 The reducer is the only place that decides anything. The runtime persists
-and delivers; adapters perform. Swapping Orca for tmux, or Pull Forge for a
+and delivers; adapters perform. Swapping Orca for tmux, or Locktender for a
 GitHub merge queue, touches only adapter scripts.
 
 ## 5. Interfaces

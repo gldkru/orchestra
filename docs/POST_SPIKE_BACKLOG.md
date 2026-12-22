@@ -7,7 +7,7 @@ it addresses.
    (e.g. `ssh host orchestra ...`). A small authenticated HTTP or socket
    ingress would remove the ssh hop and give per-session tokens, so a
    session can only report for itself.
-2. **Live Orca trial.** Run the Orca and Pull Forge adapters against a real
+2. **Live Orca trial.** Run the Orca and Locktender adapters against a real
    backlog in shadow mode (manual `notify`, real everything else). The
    JSON shapes of `orca worktree create`, `orca agent launch` and
    `orca worktree list` are parsed defensively; pin them once observed.
@@ -29,3 +29,7 @@ it addresses.
    pool could gate them.
 9. **Project hygiene classes** (C-F45, W-F17, W-F18, W-F23, W-F35): rules in
    the brief includes; not engine work.
+10. **Bind landings to the enqueued head in the queue** (C-F22): Locktender
+    takes a branch and lands its tip. It needs `enqueue --head SHA` (refuse
+    or eject when the tip differs) and the head in the ticket; the adapter
+    then passes and reports it.
