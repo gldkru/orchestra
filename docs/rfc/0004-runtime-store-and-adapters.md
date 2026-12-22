@@ -81,6 +81,19 @@ or on a natural key (the Orca adapter finds an existing worktree by branch
 before creating one). The engine tolerates duplicates on its side: a second
 `effect_ok` for a settled effect is a note.
 
+### 2.1 Polls and config edits
+
+After each drain the daemon runs every due `[[polls]]` command
+(`every_secs`, default 30): for systems that do not push results. A poll
+gets `ORCHESTRA_CONFIG`, reports through `orchestra event`, and is only
+logged when it fails; the next round repeats it. Polls run one at a time and
+hold up the loop, so `timeout_secs` defaults to 60.
+
+The daemon re-reads its config every round and applies an edit once two
+rounds saw the same text; a broken file is logged and the running config
+stays. One-shot commands always read the file, so both follow one policy.
+`deploy/orchestra@.service` runs one daemon per project.
+
 ## 3. Adapter protocol
 
 | Aspect | Contract |
@@ -124,7 +137,7 @@ change.
 |---|---|---|
 | `adapters/orca/orchestra-orca.sh` | create/remove_workspace, start_session, send_message, stop_session, notify | Orca worktrees and agent terminals; renders structured messages to text; checkpoint = ask the agent to commit WIP, grace period, close. |
 | `adapters/locktender/orchestra-locktender.sh` | enqueue, dequeue | `locktender enqueue/dequeue` locally or over ssh; ssh failure = transient. |
-| same, `sync` / `watch [secs]` | (ingress) | Ticket state → `landed`, `rejected` (§5.1). |
+| same, `sync` (a `[[polls]]` entry) | (ingress) | Ticket state → `landed`, `rejected` (§5.1). |
 | same, `plugin` | (ingress) | Locktender `flaky.main_flake` → `main_flake`; other events are ignored. |
 
 Anything else (tmux + git worktree, a GitHub merge queue, Slack for

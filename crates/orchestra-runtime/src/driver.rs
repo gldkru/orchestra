@@ -2,10 +2,12 @@
 //! classifies the result. Same contract as Git hooks or Terraform
 //! providers: any language, crash- and timeout-isolated.
 
-use crate::config::HandleConfig;
+use crate::config::{HandleConfig, PollConfig};
 use orchestra_core::Outgoing;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,32 +21,50 @@ pub enum Outcome {
     Permanent(String),
 }
 
-/// Run `handle` for `o`. The child gets its own process group, which is
-/// killed whole on timeout, so adapters cannot leave orphans behind.
-pub fn run(handle: &HandleConfig, o: &Outgoing, cwd: &std::path::Path) -> Outcome {
+/// Run `handle` for `o`.
+pub fn run(handle: &HandleConfig, o: &Outgoing, cwd: &Path) -> Outcome {
     let input = match serde_json::to_vec(o) {
         Ok(v) => v,
         Err(e) => return Outcome::Permanent(format!("encode effect: {e}")),
     };
-    let mut cmd = Command::new(&handle.cmd[0]);
-    cmd.args(&handle.cmd[1..])
+    let context = [("ORCHESTRA_OP", o.effect.handle_name().to_string()), ("ORCHESTRA_EFFECT_ID", o.id.to_string())];
+    exec(&handle.cmd, &handle.env, context, &input, handle.timeout_secs, cwd)
+}
+
+/// Run one round of `poll`; `config` is the file the daemon runs with.
+pub fn run_poll(poll: &PollConfig, config: &Path, cwd: &Path) -> Outcome {
+    let context = [("ORCHESTRA_CONFIG", config.display().to_string())];
+    exec(&poll.cmd, &poll.env, context, &[], poll.timeout_secs, cwd)
+}
+
+/// The child gets its own process group, which is killed whole on timeout,
+/// so adapters cannot leave orphans behind.
+fn exec<const N: usize>(
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    context: [(&str, String); N],
+    input: &[u8],
+    timeout_secs: u64,
+    cwd: &Path,
+) -> Outcome {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .current_dir(cwd)
-        .envs(&handle.env)
-        .env("ORCHESTRA_OP", o.effect.handle_name())
-        .env("ORCHESTRA_EFFECT_ID", o.id.to_string())
+        .envs(env)
+        .envs(context)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::Permanent(format!("spawn {}: {e}", handle.cmd[0])),
+        Err(e) => return Outcome::Permanent(format!("spawn {}: {e}", argv[0])),
     };
     let pid = child.id() as i32;
     // Small payloads: write all, close stdin, then drain on threads so a
     // chatty child cannot block on a full pipe.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&input);
+        let _ = stdin.write_all(input);
     }
     let mut out_pipe = child.stdout.take().expect("piped");
     let mut err_pipe = child.stderr.take().expect("piped");
@@ -58,7 +78,7 @@ pub fn run(handle: &HandleConfig, o: &Outgoing, cwd: &std::path::Path) -> Outcom
         let _ = err_pipe.read_to_end(&mut b);
         b
     });
-    let deadline = Instant::now() + Duration::from_secs(handle.timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -78,7 +98,7 @@ pub fn run(handle: &HandleConfig, o: &Outgoing, cwd: &std::path::Path) -> Outcom
     let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
     let tail = |s: &str| s.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
     match status {
-        None => Outcome::Transient(format!("timeout after {}s", handle.timeout_secs)),
+        None => Outcome::Transient(format!("timeout after {timeout_secs}s")),
         Some(st) if st.success() => Outcome::Done { handle: parse_handle(&stdout) },
         Some(st) if st.code() == Some(EXIT_TRANSIENT) => Outcome::Transient(tail(&stderr)),
         Some(st) => Outcome::Permanent(format!("{st}: {}", tail(&stderr))),

@@ -1,0 +1,17 @@
+# One engine per project, as a systemd user unit.
+#   cp deploy/orchestra@.service ~/.config/systemd/user/
+#   mkdir -p ~/.config/orchestra
+#   echo "ORCHESTRA_CONFIG=/path/to/project/orchestra.toml" >~/.config/orchestra/<project>.env
+#   systemctl --user enable --now orchestra@<project>
+[Unit]
+Description=Orchestra engine (%i)
+
+[Service]
+EnvironmentFile=%h/.config/orchestra/%i.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/orchestra run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

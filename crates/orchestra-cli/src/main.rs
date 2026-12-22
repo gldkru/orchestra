@@ -6,10 +6,11 @@ mod sim;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use orchestra_core::*;
+use orchestra_runtime::driver::{self, Outcome};
 use orchestra_runtime::{FileConfig, Store, executor, now};
 use std::collections::BTreeMap;
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "orchestra", version, about = "Supervise parallel coding agents: deterministic engine, pluggable adapters")]
@@ -96,7 +97,8 @@ enum Cmd {
     },
     /// Advance the clock: watchdogs, parking, cooldowns.
     Tick,
-    /// Daemon: ticks plus outbox execution. `--once` runs one round.
+    /// Daemon: ticks, outbox execution and `[[polls]]`; follows edits of the
+    /// config. `--once` runs one round.
     Run {
         #[arg(long)]
         once: bool,
@@ -172,10 +174,7 @@ fn main() -> Result<()> {
         return sim::run(args, cli.json);
     }
     let fc = FileConfig::load(&cli.config)?;
-    let mut store = Store::open(&fc.resolve(&fc.runtime.db), fc.engine.clone(), fc.runtime.snapshot_every)?;
-    if let Some((old, new)) = &store.policy_change {
-        eprintln!("policy changed: {old} -> {new}; in-flight tasks follow the new policy");
-    }
+    let mut store = open_store(&fc)?;
     let event = match cli.cmd {
         Cmd::Sim(_) => unreachable!("handled above"),
         Cmd::Status => return print_status(&store, cli.json),
@@ -205,7 +204,7 @@ fn main() -> Result<()> {
             let r = store.settle(now(), effect, status, fail.as_deref(), Some(ev))?;
             return finish(&fc, &store, r.map(|s| vec![(s.results, s.effects)]).unwrap_or_default(), cli.json);
         }
-        Cmd::Run { once } => return run_daemon(&fc, &mut store, once, cli.json),
+        Cmd::Run { once } => return run_daemon(&cli.config, fc, store, once, cli.json),
         Cmd::Event => {
             let events: Vec<Event> = std::io::stdin()
                 .lock()
@@ -353,25 +352,84 @@ fn print_status(store: &Store, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_daemon(fc: &FileConfig, store: &mut Store, once: bool, json: bool) -> Result<()> {
+fn open_store(fc: &FileConfig) -> Result<Store> {
+    let store = Store::open(&fc.resolve(&fc.runtime.db), fc.engine.clone(), fc.runtime.snapshot_every)?;
+    if let Some((old, new)) = &store.policy_change {
+        eprintln!("policy changed: {old} -> {new}; in-flight tasks follow the new policy");
+    }
+    Ok(store)
+}
+
+fn run_daemon(config: &Path, mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Result<()> {
+    let config = std::path::absolute(config)?;
     let mut next_tick = 0;
+    let mut next_poll = vec![0; fc.polls.len()];
+    let mut edited = None;
     loop {
+        if let Some(new) = reload(&config, &fc, &mut edited) {
+            store = open_store(&new)?;
+            next_tick = 0;
+            next_poll = vec![0; new.polls.len()];
+            fc = new;
+        }
         let t = now();
         if t >= next_tick {
             let s = store.submit(t, &[Event::Tick])?;
-            finish(fc, store, vec![(s.results, s.effects)], json)?;
+            finish(&fc, &store, vec![(s.results, s.effects)], json)?;
             next_tick = t + fc.runtime.tick_secs;
         }
-        let d = executor::drain(store, fc, now())?;
+        let d = executor::drain(&mut store, &fc, now())?;
         if d.done + d.failed + d.retried > 0 {
             eprintln!("drained: {d:?}");
-            write_board(fc, store)?;
+            write_board(&fc, &store)?;
+        }
+        for (poll, next) in fc.polls.iter().zip(&mut next_poll) {
+            if now() < *next {
+                continue;
+            }
+            if let Outcome::Transient(e) | Outcome::Permanent(e) = driver::run_poll(poll, &config, &fc.dir) {
+                eprintln!("poll {}: {e}", poll.cmd[0]);
+            }
+            *next = now() + poll.every_secs;
         }
         if once {
             return Ok(());
         }
         if d.done + d.failed + d.retried == 0 {
             std::thread::sleep(std::time::Duration::from_millis(fc.runtime.poll_millis));
+        }
+    }
+}
+
+/// The config after an edit, so the daemon and one-shot commands follow the
+/// same policy. An edit counts once two rounds read the same text (`edited`,
+/// with whether it was tried: the file may be half written). A broken file is reported once and the
+/// running config stays.
+fn reload(path: &Path, fc: &FileConfig, edited: &mut Option<(String, bool)>) -> Option<FileConfig> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if text == fc.text {
+        *edited = None;
+        return None;
+    }
+    match edited {
+        Some((seen, tried)) if *seen == text => {
+            if std::mem::replace(tried, true) {
+                return None;
+            }
+        }
+        _ => {
+            *edited = Some((text, false));
+            return None;
+        }
+    }
+    match FileConfig::parse(&text, fc.dir.clone()) {
+        Ok(new) => {
+            *edited = None;
+            Some(new)
+        }
+        Err(e) => {
+            eprintln!("{}: {e:#}; keeping the running config", path.display());
+            None
         }
     }
 }

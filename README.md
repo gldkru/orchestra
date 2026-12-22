@@ -18,7 +18,7 @@ coordinator's memory.
 ```
 cp orchestra.example.toml orchestra.toml      # pools, profiles, lanes, adapters
 orchestra add tasks.toml                      # [[tasks]] key, tier, claims, after, lanes...
-orchestra run                                 # daemon: ticks + outbox
+orchestra run                                 # daemon: ticks, outbox, polls (deploy/orchestra@.service)
 orchestra status | board | effects
 orchestra resolve 7 retry --profile builder-strong
 orchestra sim --policy orchestra.toml --tasks tasks.toml --seeds 1..50

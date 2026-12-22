@@ -115,9 +115,6 @@ env = { ORCA_ENVIRONMENT = "Worker" }
 cmd = ["adapters/orca/orchestra-orca.sh"]
 env = { ORCA_ENVIRONMENT = "Worker" }
 
-# Results come back through a second process next to `orchestra run`:
-#   ORCHESTRA_CONFIG=orchestra.toml LOCKTENDER_SSH=... LOCKTENDER_CONFIG=... \
-#     adapters/locktender/orchestra-locktender.sh watch 30
 # Add LOCKTENDER_REPO = "owner/name" if the host config has several projects.
 [handles.enqueue]
 cmd = ["adapters/locktender/orchestra-locktender.sh"]
@@ -125,6 +122,13 @@ env = { LOCKTENDER_SSH = "queue-host", LOCKTENDER_CONFIG = "/home/me/.config/loc
 
 [handles.dequeue]
 cmd = ["adapters/locktender/orchestra-locktender.sh"]
+env = { LOCKTENDER_SSH = "queue-host", LOCKTENDER_CONFIG = "/home/me/.config/locktender/app.toml" }
+
+# Commands `orchestra run` repeats. They report through `orchestra event`;
+# ORCHESTRA_CONFIG points to this file. Here: landings and rejections.
+[[polls]]
+cmd = ["adapters/locktender/orchestra-locktender.sh", "sync"]
+every_secs = 30
 env = { LOCKTENDER_SSH = "queue-host", LOCKTENDER_CONFIG = "/home/me/.config/locktender/app.toml" }
 
 # notify: left manual on purpose; `orchestra status` and the board show it.

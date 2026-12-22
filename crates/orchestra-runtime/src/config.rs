@@ -60,6 +60,29 @@ fn default_timeout() -> u64 {
     300
 }
 
+/// A command the daemon repeats, e.g. to read results from a system that
+/// does not push them. It reports through `orchestra event`; the daemon
+/// passes its own config in `ORCHESTRA_CONFIG`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PollConfig {
+    pub cmd: Vec<String>,
+    #[serde(default = "default_every")]
+    pub every_secs: u64,
+    #[serde(default = "default_poll_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+fn default_every() -> u64 {
+    30
+}
+
+fn default_poll_timeout() -> u64 {
+    60
+}
+
 pub const OPS: [&str; 8] =
     ["create_workspace", "remove_workspace", "start_session", "send_message", "stop_session", "enqueue", "dequeue", "notify"];
 
@@ -68,13 +91,17 @@ pub struct FileConfig {
     pub engine: Config,
     pub runtime: RuntimeConfig,
     pub handles: BTreeMap<String, HandleConfig>,
+    pub polls: Vec<PollConfig>,
     pub dir: PathBuf,
+    /// The TOML this was parsed from: how the daemon notices an edit.
+    pub text: String,
 }
 
 impl FileConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        // Absolute: adapters run in it, and `orchestra.toml` alone has an empty parent.
+        let dir = std::path::absolute(path)?.parent().map(Path::to_path_buf).unwrap_or_default();
         Self::parse(&text, dir).with_context(|| format!("parse {}", path.display()))
     }
 
@@ -94,9 +121,16 @@ impl FileConfig {
         if let Some((op, _)) = handles.iter().find(|(_, h)| h.cmd.is_empty()) {
             bail!("handle {op}: empty cmd");
         }
+        let polls: Vec<PollConfig> = match table.remove("polls") {
+            Some(v) => v.try_into()?,
+            None => Vec::new(),
+        };
+        if polls.iter().any(|p| p.cmd.is_empty()) {
+            bail!("polls: empty cmd");
+        }
         let engine: Config = toml::Value::Table(table).try_into()?;
         engine.validate().map_err(anyhow::Error::msg)?;
-        Ok(FileConfig { engine, runtime, handles, dir })
+        Ok(FileConfig { engine, runtime, handles, polls, dir, text: text.to_string() })
     }
 
     pub fn resolve(&self, p: &Path) -> PathBuf {

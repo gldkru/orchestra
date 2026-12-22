@@ -2,8 +2,7 @@
 # orchestra adapter for a Locktender merge queue (`forge = "git"`).
 #
 #   orchestra-locktender.sh              effect on stdin: enqueue | dequeue
-#   orchestra-locktender.sh sync         feed finished tickets to orchestra once
-#   orchestra-locktender.sh watch [N]    sync every N seconds (default 30)
+#   orchestra-locktender.sh sync         feed finished tickets to orchestra once ([[polls]])
 #   orchestra-locktender.sh plugin       Locktender event on stdin: flaky.main_flake
 #
 # Landings and rejections come from ticket state, not from Locktender's
@@ -13,7 +12,7 @@
 # Env, queue side:   LOCKTENDER_CONFIG (required), LOCKTENDER_BIN (default
 #                    locktender), LOCKTENDER_REPO (owner/name, for a host
 #                    config with several projects), LOCKTENDER_SSH (host).
-# Env, engine side:  ORCHESTRA_CONFIG (required for sync, watch, plugin),
+# Env, engine side:  ORCHESTRA_CONFIG (required for sync, plugin),
 #                    ORCHESTRA_BIN (default orchestra), ORCHESTRA_SSH (host).
 set -euo pipefail
 
@@ -83,15 +82,9 @@ effect)
   esac
   ;;
 sync) sync ;;
-watch)
-  while :; do
-    "$0" sync || echo "sync failed ($?), retrying in ${2:-30}s" >&2
-    sleep "${2:-30}"
-  done
-  ;;
 plugin)
   event=$(jq -c 'select(.event == "flaky.main_flake") | {type: "main_flake", test: .payload.test_id}')
   [[ -z "$event" ]] || orchestra event <<<"$event"
   ;;
-*) echo "usage: $0 [sync | watch [secs] | plugin]" >&2; exit 2 ;;
+*) echo "usage: $0 [sync | plugin]" >&2; exit 2 ;;
 esac

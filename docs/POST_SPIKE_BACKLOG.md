@@ -15,10 +15,10 @@ it addresses.
    `diff_lines = 0` against base; engine refuses done with `fix_report`.
 4. **Spec revisions** (C-F16): `revise <task>` command that returns running
    work with a structured `revised` message instead of cancel + re-add.
-5. **Concurrent writers with different policies**: two processes opening
-   the store with different configs race on the fingerprint. Make the
-   daemon the only process allowed to switch policy; CLI calls refuse when
-   their fingerprint differs.
+5. **Concurrent writers with different policies**: for up to two rounds
+   after an edit the daemon still runs the old policy while a CLI call may
+   record the new one. Make the daemon the only process allowed to switch
+   policy; CLI calls refuse when their fingerprint differs.
 6. **Simulator speed at scale**: `chaos -n 1000` runs at ~12k events/s
    versus 65k at n = 100; admission scans every queued task per batch.
    Index ready tasks by blocking reason (dependency, claim, pool) to make
