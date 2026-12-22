@@ -71,7 +71,16 @@ jobs:
       - name: Install musl toolchain
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Name the commit of the build
+        id: commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          short=$(git rev-parse --short HEAD)
+          echo "short=$short" >> "$GITHUB_OUTPUT"
       - name: Build
+        env:
+          ORCHESTRA_BUILD_COMMIT: ${{ steps.commit.outputs.short }}
         run: cargo build --release --locked -p orchestra-cli --target "${{ matrix.target }}"
       - name: Check the Linux binary is static
         if: endsWith(matrix.target, '-musl')
@@ -83,10 +92,14 @@ jobs:
       # The macOS runner is ARM64.
       - name: Check the binary runs
         if: matrix.target != 'x86_64-apple-darwin'
+        env:
+          COMMIT: ${{ steps.commit.outputs.short }}
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/orchestra"
-          "$bin" --version
+          version=$("$bin" --version)
+          echo "$version"
+          [[ "$version" == *"($COMMIT)"* ]] || { echo "::error::the version does not name commit $COMMIT"; exit 1; }
           "$bin" sim
       - name: Package
         id: package

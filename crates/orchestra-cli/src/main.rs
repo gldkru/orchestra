@@ -15,7 +15,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "orchestra", version, about = "Supervise parallel coding agents: deterministic engine, pluggable adapters")]
+#[command(name = "orchestra", version = env!("ORCHESTRA_VERSION"), about = "Supervise parallel coding agents: deterministic engine, pluggable adapters")]
 struct Cli {
     /// Engine policy, runtime and adapter configuration.
     /// Default: `.orchestra/orchestra.toml` of the project around the current
