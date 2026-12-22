@@ -88,6 +88,8 @@ orchestra answer csv-export "Semicolons, UTF-8 with BOM"
 orchestra run
 ```
 
+Changed your mind while a task is under way? Edit its brief, then `orchestra revise csv-export "Export dates as ISO 8601"`: the worker reads the brief again and continues, and the new work is reviewed and approved again.
+
 `orchestra run` returns when a new decision is waiting, when nothing can move without you, or when all tasks are settled. It prints each open item with the command that settles it. An agent in charge starts it as a background command and is woken by its exit; reports that arrive in between are kept.
 
 ## Features

@@ -12,10 +12,12 @@ pub(crate) fn signal(s: &mut State, cfg: &Config, ev: &Event, notes: &mut Vec<St
         Event::EffectOk { effect, handle } => effect_ok(s, cfg, *effect, handle.clone(), notes),
         Event::EffectFailed { effect, error } => effect_failed(s, cfg, *effect, error, notes),
         Event::Done { session, report } => match worker_of(s, *session, Phase::Running) {
+            Some(ix) if revision_in_flight(s, ix) => notes.push(format!("done from session {session} before the revision reached it")),
             Some(ix) => on_done(s, cfg, ix, *session, report),
             None => notes.push(format!("stale done from session {session}")),
         },
         Event::Ask { session, question } => match worker_of(s, *session, Phase::Running) {
+            Some(ix) if revision_in_flight(s, ix) => notes.push(format!("question from session {session} before the revision reached it")),
             Some(ix) => {
                 idle(s, *session);
                 s.set_phase(ix, Phase::WaitingAnswer);
@@ -120,6 +122,13 @@ fn on_usage(s: &mut State, cfg: &Config, ix: TaskIx, role: Role, session: Sessio
 fn worker_of(s: &State, session: SessionId, phase: Phase) -> Option<TaskIx> {
     let ix = s.sessions.get(&session).filter(|x| x.role == Role::Worker)?.task;
     (s.task(ix).worker == Some(session) && s.task(ix).phase == phase).then_some(ix)
+}
+
+/// The last thing sent to the task's session is a message not confirmed yet.
+/// Only `revise` records one in `Task::pending`: what the worker says until
+/// then, it wrote without the revision.
+fn revision_in_flight(s: &State, ix: TaskIx) -> bool {
+    s.task(ix).pending.is_some_and(|e| matches!(s.pending.get(&e), Some(Pending::Message { .. })))
 }
 
 fn idle(s: &mut State, session: SessionId) {
@@ -263,6 +272,7 @@ fn on_done(s: &mut State, cfg: &Config, ix: TaskIx, session: SessionId, r: &Repo
     t.base = r.base.clone();
     t.ordinals = r.ordinals.clone();
     t.resume = None;
+    t.revision = None;
     t.report_fixes = 0;
     t.review_passed &= same;
     t.human_approved &= same;
@@ -437,16 +447,67 @@ pub(crate) fn cancel(s: &mut State, ix: TaskIx, why: &str) {
     }
 }
 
-/// Queue rework for admission. Waking an idle worker takes an active slot
-/// like a fresh start does, so delivery happens in `schedule::admit`: to
-/// the idle session if it is still there, else to a restarted one.
+/// The brief changed: what was reviewed or approved no longer counts, and the
+/// worker reads the brief again. The caller refuses terminal and escalated
+/// tasks.
+pub(crate) fn revise(s: &mut State, ix: TaskIx, text: &str) {
+    let t = s.task_mut(ix);
+    fresh_effort(t);
+    t.review_passed = false;
+    t.human_approved = false;
+    t.revision = Some(match t.revision.take() {
+        Some(earlier) => format!("{earlier}\n{text}"),
+        None => text.to_string(),
+    });
+    let phase = t.phase;
+    s.close_decisions(ix, &[DecisionKind::Question, DecisionKind::HumanGate, DecisionKind::QueueSilent]);
+    s.release_lanes(ix);
+    match phase {
+        // Nothing sent yet: the start picks the message up.
+        Phase::Queued | Phase::Provisioning => {}
+        // The worker is mid-turn and takes the message without a restart.
+        Phase::Running => steer(s, ix),
+        _ => {
+            if let Some(r) = s.task_mut(ix).reviewer.take() {
+                stop_session(s, r);
+            }
+            remove_review_workspace(s, ix);
+            dequeue(s, ix);
+            back_to_worker(s, ix);
+        }
+    }
+}
+
+/// Send the revision to the busy worker of a `Running` task.
+fn steer(s: &mut State, ix: TaskIx) {
+    let now = s.now;
+    let t = s.task(ix);
+    let message = t.instruction().expect("a revised task has a message");
+    let task = t.spec.key.clone();
+    let session = t.worker.expect("a running task has a worker");
+    let x = s.sessions.get_mut(&session).expect("worker session");
+    x.since = now;
+    x.nudged = false;
+    let handle = x.ext.clone().expect("busy session has a handle");
+    let e = s.emit(Effect::SendMessage { session, handle, task, message }, Pending::Message { task: ix, session });
+    s.task_mut(ix).pending = Some(e);
+}
+
+/// Queue rework for admission.
 pub(crate) fn rework(s: &mut State, ix: TaskIx, msg: Message) {
     let t = s.task_mut(ix);
     if matches!(msg, Message::Return { .. }) {
         t.review_passed = false;
     }
     t.resume = Some(msg);
-    let worker = t.worker;
+    back_to_worker(s, ix);
+}
+
+/// Waking an idle worker takes an active slot like a fresh start does, so
+/// delivery happens in `schedule::admit`: to the idle session if it is still
+/// there, else to a restarted one.
+fn back_to_worker(s: &mut State, ix: TaskIx) {
+    let worker = s.task(ix).worker;
     // A session still starting cannot take a message: restart cleanly.
     if worker.is_some_and(|w| s.sessions.get(&w).is_none_or(|x| x.state != SessionState::Idle)) {
         let w = s.task_mut(ix).worker.take().expect("checked");
@@ -549,12 +610,16 @@ pub(crate) fn retry(s: &mut State, ix: TaskIx, profile: Option<String>, kind: De
 /// A decision grants a fresh effort budget: I6 bounds effort between two
 /// decisions, never in total.
 fn fresh_budget(t: &mut Task) {
+    fresh_effort(t);
+    t.cost_granted = t.cost();
+}
+
+fn fresh_effort(t: &mut Task) {
     t.attempt = 0;
     t.report_fixes = 0;
     t.returns = 0;
     t.rejections = 0;
     t.review_attempt = 0;
-    t.cost_granted = t.cost();
 }
 
 /// The coordinator turns an escalation into findings for the worker (e.g.

@@ -40,6 +40,7 @@ fn apply_inner(s: &mut State, cfg: &Config, now: Ts, ev: &Event) -> Result<Outco
             let ix = live_task(s, task)?;
             flow::cancel(s, ix, "cancelled by coordinator");
         }
+        Event::Revise { task, text } => revise(s, task, text)?,
         Event::Answer { task, text } => answer(s, task, text)?,
         Event::Approve { task } => approve(s, task)?,
         Event::Resolve { decision, resolution } => resolve(s, cfg, *decision, resolution)?,
@@ -174,6 +175,7 @@ pub(crate) fn add_tasks(s: &mut State, cfg: &Config, specs: &[TaskSpec]) -> Resu
             enqueued_head: None,
             ordinals: BTreeMap::new(),
             resume: None,
+            revision: None,
             review_passed: false,
             human_approved: false,
             outside_claims: vec![],
@@ -189,6 +191,22 @@ pub(crate) fn add_tasks(s: &mut State, cfg: &Config, specs: &[TaskSpec]) -> Resu
     }
     s.recompute_levels();
     Ok(())
+}
+
+fn revise(s: &mut State, key: &str, text: &str) -> Result<(), String> {
+    let ix = s.task_ix(key).ok_or_else(|| format!("unknown task {key}: add it with `add`"))?;
+    match s.task(ix).phase {
+        phase @ (Phase::Landed | Phase::Cancelled) => Err(format!("task {key} is {phase:?}: add a new task for the change")),
+        Phase::Escalated => {
+            let d = s.decisions.iter().find(|d| d.open && d.task == Some(ix) && flow::PARKING.contains(&d.kind));
+            let id = d.expect("an escalated task has an open decision").id;
+            Err(format!("task {key} is escalated: resolve decision {id} first, then revise"))
+        }
+        _ => {
+            flow::revise(s, ix, text);
+            Ok(())
+        }
+    }
 }
 
 fn answer(s: &mut State, key: &str, text: &str) -> Result<(), String> {

@@ -34,7 +34,7 @@ where the failure is now excluded:
 | C-F13 | Several writers to main | Workers never land; only `enqueue` effects reach the queue | Engine |
 | C-F14 | Messages to dead addresses | Messages address a session id; a message to a gone session restarts via admission with `resume` | Engine |
 | C-F15 | Session end treated as ticket end | Task phase and session lifetime are separate; landing is driven by queue signals | Engine |
-| C-F16 | Spec revisions invalidate in-flight work late | `hold` + `cancel`/`answer`; no automatic spec diffing | Backlog |
+| C-F16 | Spec revisions invalidate in-flight work late | `revise` sends the change to the task and voids its review and approval (RFC 0002 §4.1); no automatic spec diffing | Engine |
 | C-F17 | Scope/tier drift found at handoff | `budget_lines` with overrun decision at done; tier fixed at add | Engine |
 | C-F18 | Routing by hand | `routing` rules by tier/kind; `escalate_to` on lost sessions; provider caps and rate-limit cooldown, fed by the `omp` poll | Engine + Policy |
 | C-F19 | User decisions block silently | Every wait on a person is an open decision; I10; `notify` effect | Engine |

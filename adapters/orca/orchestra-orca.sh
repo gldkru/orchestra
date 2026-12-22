@@ -54,7 +54,7 @@ checkpoint() { # <workspace>
 render() { # <session>
   jq -r --arg r "$report $1" '
     def done: "\($r) done --branch <branch> --head <full sha>";
-    if .kind == "nudge" then "Status check: continue. If you are finished, report: \(done). If you are blocked, ask: \($r) ask \"<question>\""
+    def wording: if .kind == "nudge" then "Status check: continue. If you are finished, report: \(done). If you are blocked, ask: \($r) ask \"<question>\""
     elif .kind == "answer" then "Answer to your question: \(.text)"
     elif .kind == "return" then "Review returned your work. Fix every finding, commit, then report again (\(done)):\n\(.findings)"
     elif .kind == "fix_report" then "Your report was refused: \(.problem). Fix it and report again: \(done)"
@@ -62,7 +62,9 @@ render() { # <session>
     elif .kind == "renumber" then "Renumber your \(.lane) to \(.to), commit, then report again: \(done) --ordinal \(.lane)=\(.to)"
     elif .kind == "rejected" then "The merge queue rejected your branch. Fix it, commit, then report again (\(done)):\n\(.reason)"
     elif .kind == "resume" then "You continue work that an earlier session left on this branch (\(.reason)). Read the branch log and diff first."
-    else tostring end'
+    elif .kind == "revised" then "Your task changed. Read your brief files again before you go on; keep what still applies of any work already on this branch. If you had an open question, this answers it. What changed:\n\(.changes)\nWhen finished, commit and report: \(done)" + (if .also then "\n\nAlso still to take into account:\n" + (.also | wording) else "" end)
+    else tostring end;
+    wording'
 }
 
 prompt() {

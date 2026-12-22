@@ -208,7 +208,7 @@ The merge queue reports through `orchestra queue landed|rejected|flake` or
 raw JSONL into `orchestra event` (the Locktender adapter does the latter,
 §5.1).
 
-The coordinator works through `add`, `answer`, `approve`, `resolve`,
+The coordinator works through `add`, `revise`, `answer`, `approve`, `resolve`,
 `cancel`, `hold`, `release`, reads `status` / `board`, and never needs to
 remember state: the board file (`[runtime] board`) is rewritten after every
 change.

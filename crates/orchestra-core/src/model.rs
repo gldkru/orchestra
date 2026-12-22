@@ -125,6 +125,9 @@ pub enum Message {
     Rejected { reason: String },
     /// Fresh session continuing earlier work in the same workspace.
     Resume { reason: String },
+    /// The brief changed: read it again. `also` is the other instruction the
+    /// worker has not reported on yet.
+    Revised { changes: String, also: Option<Box<Message>> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +162,10 @@ pub struct Task {
     pub ordinals: BTreeMap<String, u32>,
     /// Message for the next session start or the current session.
     pub resume: Option<Message>,
+    /// Texts of the revisions that no accepted report covers yet. Kept apart
+    /// from `resume`, so that neither replaces the other.
+    #[serde(default)]
+    pub revision: Option<String>,
     /// Both hold for the patch at `head`; a different patch clears them.
     pub review_passed: bool,
     pub human_approved: bool,
@@ -189,6 +196,15 @@ impl Task {
     /// A task holds its claims while it owns a workspace or is in flight.
     pub fn holds_claims(&self) -> bool {
         !self.phase.is_terminal() && (self.phase != Phase::Queued || self.workspace.is_some())
+    }
+
+    /// What the worker is told at its next start or wake: `resume`, inside the
+    /// revision while there is one.
+    pub(crate) fn instruction(&self) -> Option<Message> {
+        match &self.revision {
+            Some(changes) => Some(Message::Revised { changes: changes.clone(), also: self.resume.clone().map(Box::new) }),
+            None => self.resume.clone(),
+        }
     }
 
     /// The wait for `enqueue` is over: confirmed, or the task moved on.
