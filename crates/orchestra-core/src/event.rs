@@ -98,6 +98,8 @@ pub enum Event {
     /// Take over tasks already in flight elsewhere (see `adopt.rs`).
     Adopt { tasks: Vec<Adoption> },
     Cancel { task: String },
+    /// The brief of a task changed; `text` says what.
+    Revise { task: String, text: String },
     Answer { task: String, text: String },
     Approve { task: String },
     Resolve { decision: DecisionId, resolution: Resolution },
@@ -137,6 +139,7 @@ impl Event {
             Event::AddTasks { .. }
                 | Event::Adopt { .. }
                 | Event::Cancel { .. }
+                | Event::Revise { .. }
                 | Event::Answer { .. }
                 | Event::Approve { .. }
                 | Event::Resolve { .. }

@@ -73,7 +73,7 @@ GitHub merge queue, touches only adapter scripts.
 
 One JSON object per event, tagged by `type` (snake_case). Two kinds:
 
-- **Commands** (`add_tasks`, `cancel`, `answer`, `approve`, `resolve`,
+- **Commands** (`add_tasks`, `cancel`, `revise`, `answer`, `approve`, `resolve`,
   `hold`, `release`) come from the coordinator. They are validated in full
   before any mutation and refused with an error message; a refused command
   leaves no trace.
@@ -101,7 +101,7 @@ Tagged by `op`, each carrying an `id` that is the idempotency key:
 | `notify` | decision, task?, kind, text | – |
 
 Messages are structured (`nudge`, `answer`, `return`, `fix_report`,
-`rebase`, `renumber`, `rejected`, `resume`); adapters render wording. This
+`rebase`, `renumber`, `rejected`, `resume`, `revised`); adapters render wording. This
 removes prose drift between briefs and lets the simulator react without
 parsing text.
 

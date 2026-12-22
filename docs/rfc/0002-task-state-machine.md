@@ -48,6 +48,7 @@ Status: spike implemented (2026-12-18)
   Escalated --resolve retry--> back to the stage it left (fresh effort budget)
   Escalated --resolve accept--> past the gate (budget, review block), or Landed (landed_other)
   any non-terminal --cancel--> Cancelled
+  any non-terminal but Escalated --revise--> back to its worker (§4.1)
 ```
 
 `Landed` and `Cancelled` are terminal. Every transition goes through
@@ -90,6 +91,39 @@ the number. Any other `done` clears both, so a fix for failed checks or a
 resolved conflict is reviewed, and approved by a person, again. Findings
 (`return`) clear the pass at once. `approve` needs reported work to approve:
 it is refused while a worker is on the task.
+
+### 4.1 Revision
+
+`revise <task> <what changed>` tells the engine that the brief changed while
+the task is under way. The worker reads the brief files from disk; the engine
+carries only the text, in a `revised` message. `review_passed` and
+`human_approved` are cleared, so the next `done` is reviewed, and approved,
+again even if it names the same head.
+
+| Task is | Effect |
+|---|---|
+| `Running` | The busy session gets the message and keeps working. A `done` or `ask` that arrives before the message is confirmed delivered was written without it: noted, not applied |
+| `ReviewQueued`, `InReview`, `Approved`, `AwaitingHuman`, `Enqueued`, `WaitingAnswer` | Rework with the message. A running review stops; an enqueued task leaves the queue with everything stacked on it |
+| `Starting` | The start in flight carries the old message: that session is stopped and another one started |
+| `Queued`, `Provisioning` | The next session start carries the message |
+| `Escalated` | Refused: resolve the decision first |
+| `Landed`, `Cancelled`, unknown | Refused: a change is a new task |
+
+An open `question`, `human_gate` or `queue_silent` decision of the task
+closes, and its lanes are released.
+
+Until an accepted `done`, the revision stays with the task, apart from
+`resume`, and the texts of several revisions join. Every message to the worker
+in that time, whether a wake, a restart or the revision itself, is `revised`
+with all of them and, as `also`, the instruction not reported on yet (findings,
+an answer, a rebase, a refused report, a restart reason). A later message
+therefore never replaces the revision, nor the revision it, and a lost session
+or a failed send loses neither. A live session may read a text twice.
+
+A revision is a coordinator's decision: `attempt`, `returns`, `rejections`,
+`review_attempt` and `report_fixes` start over (I6). It grants no budget:
+spending still counts from the last decision that did, and an accepted diff
+budget stays as it was.
 
 ## 5. Admission
 

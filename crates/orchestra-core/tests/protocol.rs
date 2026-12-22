@@ -39,6 +39,10 @@ impl H {
         self.s.task(self.s.task_ix(key).unwrap()).phase
     }
 
+    fn worker_starts(&self) -> usize {
+        self.log.iter().filter(|e| matches!(e, Effect::StartSession { role: Role::Worker, .. })).count()
+    }
+
     fn worker(&self, key: &str) -> SessionId {
         self.s.task(self.s.task_ix(key).unwrap()).worker.unwrap()
     }
@@ -154,6 +158,186 @@ fn a_task_parked_during_admission_needs_a_session_slot_again() {
     assert_eq!(h.phase("d"), Phase::Queued);
     assert_eq!(h.phase("b"), Phase::Queued);
     assert_eq!(h.s.sessions.len(), 3);
+}
+
+fn revise(h: &mut H, key: &str, text: &str) -> Vec<Effect> {
+    h.send(Event::Revise { task: key.into(), text: text.into() }).unwrap()
+}
+
+fn revised(changes: &str) -> Message {
+    Message::Revised { changes: changes.into(), also: None }
+}
+
+/// What the replacement of the lost session of `key` is told.
+fn restarted_with(h: &mut H, key: &str) -> (String, Option<Message>) {
+    let out = h.send(Event::Exited { session: h.worker(key), reason: "crash".into() }).unwrap();
+    out.into_iter()
+        .find_map(|e| match e {
+            Effect::StartSession { message: Some(Message::Revised { changes, also }), .. } => Some((changes, also.map(|m| *m))),
+            _ => None,
+        })
+        .expect("restarted with the revision")
+}
+
+#[test]
+fn a_running_worker_is_told_and_what_it_sent_before_that_does_not_count() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    let session = h.worker("a");
+    let out = step(&mut h.s, &h.cfg, 10, &Event::Revise { task: "a".into(), text: "use UTF-8".into() }).unwrap();
+    let [Outgoing { id, effect: Effect::SendMessage { message, .. } }] = out.effects.as_slice() else { panic!("{out:?}") };
+    assert_eq!(*message, revised("use UTF-8"));
+    let report = Report { branch: "task/a".into(), head: "old".into(), evidence: vec!["e".into()], ..Default::default() };
+    for ev in [Event::Done { session, report }, Event::Ask { session, question: "?".into() }] {
+        let out = step(&mut h.s, &h.cfg, 11, &ev).unwrap();
+        assert!(out.notes[0].contains("before the revision"), "{out:?}");
+        assert_eq!(h.phase("a"), Phase::Running);
+    }
+    h.send(Event::EffectOk { effect: *id, handle: None }).unwrap();
+    h.done("a", |_| {});
+    assert_eq!(h.phase("a"), Phase::Enqueued);
+    assert_eq!(h.worker_starts(), 1, "the session and its work are kept");
+}
+
+#[test]
+fn a_revision_stops_the_review_and_voids_approval_of_the_same_head() {
+    let mut h = H::new(config(1, 2, 1, &[Tier::M]));
+    let mut a = task("a", Tier::M);
+    a.human_gate = true;
+    add(&mut h, vec![a]).unwrap();
+    h.done("a", |r| r.head = "a1".into());
+    h.send(Event::Approve { task: "a".into() }).unwrap();
+    assert_eq!(h.phase("a"), Phase::InReview);
+    let ix = h.s.task_ix("a").unwrap();
+    let reviewer = h.s.task(ix).reviewer.unwrap();
+
+    let out = revise(&mut h, "a", "also handle quotes");
+    assert!(out.iter().any(|e| matches!(e, Effect::StopSession { session, .. } if *session == reviewer)), "{out:?}");
+    assert!(out.iter().any(|e| matches!(e, Effect::RemoveWorkspace { .. })), "{out:?}");
+    assert!(out.iter().any(|e| matches!(e, Effect::SendMessage { message, .. } if *message == revised("also handle quotes"))), "{out:?}");
+    assert_eq!(h.phase("a"), Phase::Running);
+    let late = step(&mut h.s, &h.cfg, h.t, &Event::Verdict { session: reviewer, head: Some("a1".into()), verdict: Verdict::Pass }).unwrap();
+    assert!(late.notes[0].contains("stale"), "{late:?}");
+
+    h.done("a", |r| r.head = "a1".into());
+    assert_eq!(h.phase("a"), Phase::InReview, "the same head is reviewed again");
+    let reviewer = h.s.task(ix).reviewer.unwrap();
+    h.send(Event::Verdict { session: reviewer, head: Some("a1".into()), verdict: Verdict::Pass }).unwrap();
+    assert_eq!(h.phase("a"), Phase::AwaitingHuman, "and approved again");
+
+    revise(&mut h, "a", "and tabs");
+    assert!(h.s.decisions.iter().all(|d| !d.open), "the approval request is withdrawn");
+    assert_eq!(h.phase("a"), Phase::Running);
+}
+
+#[test]
+fn revising_an_enqueued_parent_takes_its_stack_out_of_the_queue() {
+    let mut h = H::new(config(2, 2, 1, &[]));
+    let mut b = task("b", Tier::S);
+    b.stacked_on = Some("a".into());
+    add(&mut h, vec![task("a", Tier::S), b]).unwrap();
+    h.done("a", |r| r.head = "a1".into());
+    h.done("b", |r| r.base = Some("a1".into()));
+    assert_eq!((h.phase("a"), h.phase("b")), (Phase::Enqueued, Phase::Enqueued));
+
+    let out = revise(&mut h, "a", "rename the column");
+    let dequeued: Vec<&str> = out.iter().filter_map(|e| if let Effect::Dequeue { task, .. } = e { Some(task.as_str()) } else { None }).collect();
+    assert_eq!(dequeued, ["b", "a"]);
+    assert!(out.iter().any(|e| matches!(e, Effect::StartSession { message: Some(m), .. } if *m == revised("rename the column"))), "{out:?}");
+    assert_eq!((h.phase("a"), h.phase("b")), (Phase::Running, Phase::Approved));
+}
+
+#[test]
+fn a_revision_answers_the_open_question_and_resets_effort_but_not_money() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    h.done("a", |r| r.dirty = true);
+    let session = h.worker("a");
+    h.send(Event::Usage { session, cents: 70 }).unwrap();
+    h.send(Event::Ask { session, question: "comma or semicolon?".into() }).unwrap();
+    let out = revise(&mut h, "a", "semicolon");
+    let expected = Message::Revised {
+        changes: "semicolon".into(),
+        also: Some(Box::new(Message::FixReport { problem: "workspace has uncommitted changes; commit everything".into() })),
+    };
+    assert!(out.iter().any(|e| matches!(e, Effect::SendMessage { message, .. } if *message == expected)), "{out:?}");
+    assert_eq!(h.phase("a"), Phase::Running);
+    assert!(h.s.decisions.iter().all(|d| !d.open));
+    let t = h.s.task(h.s.task_ix("a").unwrap());
+    assert_eq!((t.report_fixes, t.cost_granted), (0, 0));
+}
+
+#[test]
+fn a_task_not_started_gets_the_revision_with_its_brief() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S), task("b", Tier::S)]).unwrap();
+    assert!(revise(&mut h, "b", "one").is_empty());
+    assert!(revise(&mut h, "b", "two").is_empty());
+    let out = h.done("a", |_| {});
+    assert!(out.iter().any(|e| matches!(e, Effect::StartSession { task, message: Some(m), .. } if task == "b" && *m == revised("one\ntwo"))), "{out:?}");
+}
+
+#[test]
+fn a_revision_keeps_a_message_that_was_never_delivered() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    h.send(Event::Ask { session: h.worker("a"), question: "port?".into() }).unwrap();
+    h.send(Event::Hold { name: "h".into(), pool: None, enqueue: false, reason: "r".into() }).unwrap();
+    h.send(Event::Answer { task: "a".into(), text: "8080".into() }).unwrap();
+    revise(&mut h, "a", "serve TLS");
+    let out = h.send(Event::Release { name: "h".into() }).unwrap();
+    let expected = Message::Revised { changes: "serve TLS".into(), also: Some(Box::new(Message::Answer { text: "8080".into() })) };
+    assert!(out.iter().any(|e| matches!(e, Effect::SendMessage { message, .. } if *message == expected)), "{out:?}");
+}
+
+#[test]
+fn a_restarted_session_still_gets_the_findings_under_revision() {
+    let mut h = H::new(config(1, 2, 1, &[Tier::M]));
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    h.done("a", |_| {});
+    let reviewer = h.s.task(h.s.task_ix("a").unwrap()).reviewer.unwrap();
+    h.send(Event::Verdict { session: reviewer, head: None, verdict: Verdict::Return { findings: "F1".into() } }).unwrap();
+    revise(&mut h, "a", "R1");
+    assert_eq!(restarted_with(&mut h, "a"), ("R1".into(), Some(Message::Return { findings: "F1".into() })));
+}
+
+#[test]
+fn revisions_outlive_later_messages_and_lost_sessions_until_reported() {
+    let mut h = H::new(config(1, 1, 1, &[]));
+    h.cfg.engine.max_attempts = 5;
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    revise(&mut h, "a", "R1");
+    revise(&mut h, "a", "R2");
+    let (changes, also) = restarted_with(&mut h, "a");
+    assert_eq!(changes, "R1\nR2");
+    assert!(matches!(also, Some(Message::Resume { .. })), "{also:?}");
+
+    h.send(Event::Ask { session: h.worker("a"), question: "?".into() }).unwrap();
+    h.send(Event::Answer { task: "a".into(), text: "yes".into() }).unwrap();
+    assert_eq!(restarted_with(&mut h, "a"), ("R1\nR2".into(), Some(Message::Answer { text: "yes".into() })));
+
+    h.done("a", |_| {});
+    assert_eq!(h.s.task(h.s.task_ix("a").unwrap()).revision, None);
+}
+
+#[test]
+fn revise_is_refused_where_there_is_nothing_to_send_it_to() {
+    let mut h = H::new(config(3, 3, 1, &[]));
+    add(&mut h, vec![task("landed", Tier::S), task("gone", Tier::S), task("stuck", Tier::S)]).unwrap();
+    h.done("landed", |r| r.head = "l1".into());
+    h.send(Event::Landed { branch: "task/landed".into(), head: "l1".into(), main: None }).unwrap();
+    h.send(Event::Cancel { task: "gone".into() }).unwrap();
+    for _ in 0..=h.cfg.engine.max_report_fixes {
+        h.done("stuck", |r| r.dirty = true);
+    }
+    let id = h.s.decisions.iter().find(|d| d.open).unwrap().id;
+    let before = h.s.clone();
+    for (key, hint) in [("landed", "add a new task"), ("gone", "add a new task"), ("stuck", "resolve decision"), ("nobody", "unknown task")] {
+        let err = h.send(Event::Revise { task: key.into(), text: "x".into() }).unwrap_err();
+        assert!(err.contains(hint), "{err}");
+    }
+    assert!(h.send(Event::Revise { task: "stuck".into(), text: "x".into() }).unwrap_err().contains(&id.to_string()));
+    assert_eq!(h.s, before);
 }
 
 #[test]

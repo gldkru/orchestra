@@ -165,7 +165,7 @@ fn wake(s: &mut State, ix: TaskIx, session: SessionId) {
     x.nudged = false;
     let handle = x.ext.clone().expect("idle session has a handle");
     let t = s.task(ix);
-    let (task, message) = (t.spec.key.clone(), t.resume.clone().expect("rework carries a message"));
+    let (task, message) = (t.spec.key.clone(), t.instruction().expect("rework carries a message"));
     s.emit(Effect::SendMessage { session, handle, task, message }, Pending::Message { task: ix, session });
     s.set_phase(ix, Phase::Running);
 }
@@ -358,7 +358,7 @@ pub(crate) fn start_session(s: &mut State, cfg: &Config, ix: TaskIx, id: Session
     let sess = &s.sessions[&id];
     let t = s.task(ix);
     let (role, workspace, message) = match sess.role {
-        Role::Worker => (Role::Worker, t.workspace.clone(), t.resume.clone()),
+        Role::Worker => (Role::Worker, t.workspace.clone(), t.instruction()),
         Role::Reviewer => (Role::Reviewer, t.review_workspace.clone(), None),
     };
     // Shared rules are attached by the engine, never pasted by hand.

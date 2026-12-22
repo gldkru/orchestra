@@ -48,6 +48,13 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Tell a task that its brief changed: edit the brief files, then say what
+    /// changed. Its worker reads them again; review and approval start over.
+    Revise {
+        task: String,
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
     /// Answer a worker's question.
     Answer { task: String, text: Vec<String> },
     /// Pass a task's human gate.
@@ -290,6 +297,7 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
             Event::Adopt { tasks: toml::from_str::<File>(&text)?.adopt }
         }
+        Cmd::Revise { task, text } => Event::Revise { task, text: text.join(" ") },
         Cmd::Answer { task, text } => Event::Answer { task, text: text.join(" ") },
         Cmd::Approve { task } => Event::Approve { task },
         Cmd::Resolve { decision, action, profile, findings } => Event::Resolve {
