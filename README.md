@@ -49,12 +49,12 @@ cargo build --release
 Running needs Linux or macOS and `git`; the bundled adapters also need `bash` and `jq`. Take a binary from [GitHub Releases](https://github.com/gldkru/orchestra/releases/latest):
 
 ```bash
-v=v0.2.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, x86_64-apple-darwin, aarch64-apple-darwin
+v=v0.3.0 t=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, x86_64-apple-darwin, aarch64-apple-darwin
 curl -fsSL "https://github.com/gldkru/orchestra/releases/download/$v/orchestra-$v-$t.tar.gz" | tar xz
 install -m 755 "orchestra-$v-$t/orchestra" ~/.local/bin/
 ```
 
-or build it with a Rust toolchain that knows edition 2024: `cargo install --path crates/orchestra-cli`. Upgrading from 0.1 takes [one extra step](CHANGELOG.md#020---2026-12-22).
+or build it with a Rust toolchain that knows edition 2024: `cargo install --path crates/orchestra-cli`. To upgrade, install the new binary over the old one: agents and an active `orchestra run` go on. From 0.2 [stop `run` once](CHANGELOG.md#030---2026-12-22); 0.1 takes [one extra step](CHANGELOG.md#020---2026-12-22).
 
 ```bash
 cd ~/my-project

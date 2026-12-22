@@ -11,8 +11,8 @@
   `host` (pressure).
 - A review pass and a human approval hold for a patch, not for a task
   (RFC 0002 §4); git decides whether a patch is the same (RFC 0004 §2.3).
-- Tests: analytic 6, protocol 35, calibration 8, stochastic 5, golden 3,
-  runtime 10, locktender adapter 5, run and other adapters 18.
+- `run` becomes a replaced binary by `exec`; raise `FORMAT` in the store when
+  the stored shape or meaning changes (RFC 0004 §6).
 - Engine speed (`sim --bench`, 24 threads): 707k events/s at 100 tasks, 621k
   at 1000, 523k on a 2000-task DAG.
 - Tried with real agents: two workers at once, a review return, a rebase that
@@ -38,3 +38,4 @@
 - 2026-12-22: first batch with two workers, on this backlog: one policy at a time, admission index, log compaction. 3 landed, $3.72, no session lost, no decision opened; review caught an I2 violation in the admission index. After a clean rebase the engine kept the review, confirmed with `git range-diff`. `stats` does not count waiting for a manual merge (backlog 3).
 - 2026-12-22: changelog, license file and a release workflow modelled on Locktender's (tag, CI, four targets, checksums, attestation); versions 0.1.0 (source only, `f528b9f`) and 0.2.0. The GitHub repository is public.
 - 2026-12-22: `stats` counts the wait for a merge by hand. Second batch, landed by Locktender (three batches, no rejection): `revise`, `sim --stats`, help for `queue`; $4.17, four review returns, one escalation. The batch ran on an engine built before the log compaction and the admission index: a leftover `CARGO_TARGET_DIR` made the install copy an old binary, so those two are not tried live yet.
+- 2026-12-22: third batch, on the current engine: build commit in `--version`, hand-over time out of `sim --stats`, upgrade of an active `run`; $5.05. `revise` used live on a running worker. Found by use: `run` returned while work waited for the `host` poll; the `omp` poll skipped a file when `jq` closed the pipe early; uncommitted edits in this checkout made Locktender refuse a landing twice. Release 0.3.0.
