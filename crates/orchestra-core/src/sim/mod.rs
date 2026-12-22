@@ -4,10 +4,12 @@
 //!
 //! Same scenario + seed = same trace hash, so metrics are golden-testable.
 
+mod calibrate;
 pub mod presets;
 mod rng;
 mod world;
 
+pub use calibrate::{Calibration, Finding, MIN_SAMPLES, Stats, calibrate};
 pub use rng::Rng;
 
 use crate::model::*;

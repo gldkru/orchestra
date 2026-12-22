@@ -182,3 +182,69 @@ reports makespan, lead time p95, restarts, returns, rejections, renumbers and
 session utilization; `--json` emits one metrics object per seed. A policy
 change that violates an invariant or strands a task fails with the seed and
 a description of every stuck task and what it waits on.
+
+### 7.1 Numbers of real runs
+
+```
+orchestra --json stats > stats.json
+orchestra sim --policy orchestra.toml --tasks backlog.toml --stats stats.json
+```
+
+`sim::calibrate` is a pure function: it starts from the behavior of the
+scenario and replaces only the keys below. Precedence, key by key:
+`--behavior`, then `--stats`, then the scenario. (Without `--stats` a
+behavior file replaces the whole behavior, as before.) stderr lists every
+group of keys as taken or kept, with the reason.
+
+A group is taken only with **20 samples** of its own: below that the
+standard error of a rate exceeds 11 points (√(¼/20)), and one event moves
+it by 50 permille or more.
+
+The simulated policy need not be the one that ran (no review, another
+reviewer, a named scenario), so roles come from the counters first. A profile
+with a return, rejection or landing worked. One without them reviewed, unless
+the policy's routing (default, rules and `escalate_to` from those) can give
+it work and `[review]` does not name it. If `InReview` time was recorded and
+no profile is left as reviewer, `work_secs` (with its group), `review_secs`
+and `p_return` are kept.
+
+| Keys | Estimate | Samples |
+|---|---|---|
+| `work_secs`, `work_jitter_secs`, `rework_secs` | `Running` / work stays | work stays: max(worker sessions, landed + returned + rejected + lost) |
+| `review_secs` | `InReview` / reviewer sessions | reviewer sessions |
+| `queue_secs` | `Enqueued` / merge attempts | landed + rejected |
+| `p_exit` | lost / (work stays + reviewer sessions) | that sum |
+| `p_return` | returned / verdicts | reviewer sessions not lost |
+| `p_checks` | rejected / merge attempts | landed + rejected |
+
+The loss rate is per stay, not per session, because the simulator draws a
+loss at every stay of a session.
+
+What the counters cannot tell apart, and what is done about it:
+
+- **First work and rework** share `Running`: both get the mean. The
+  scenario's jitter is kept (at most twice the mean) and centred on it. A
+  `work_jitter_secs` from `--behavior` takes its place before the centring,
+  so it does not move the mean, unless it is more than twice the mean (it
+  stands, and stderr says so) or the file sets `work_secs` too (both stand).
+- **Exit, stall, failed start, rate limit** are all `lost`: the rate goes to
+  `p_exit`; `p_stall`, `p_effect_fail` and `p_rate_limit` become 0, or
+  losses would count twice. This also drops the simulator's other failed
+  effects (workspace, enqueue).
+- **Conflicts and failed checks** are all `rejected`: the rate goes to
+  `p_checks`, `p_conflict` becomes 0. A failed check always needs a new
+  review, so the error is on the slow side.
+- **Workers and reviewers on one profile** cannot be separated: work and
+  review durations and `p_return` are kept. This is seen when `[review]` names
+  the profile, or when no other profile reviewed. A profile outside `[review]`
+  that did both, next to one that only reviewed, is indistinguishable from a
+  worker.
+- **Stays** are not counted. Questions, report fixes, renumbers, rebases
+  before the queue and tasks dequeued with their parent add stays that no
+  counter shows, so durations lean long. Open stays are included up to the
+  time of `stats`.
+- **`Enqueued`** includes the wait for a merge by hand: it is the queue
+  latency of that project.
+
+Every other key (questions, blocks, dirty reports, coordinator time, …) has
+no counter and keeps the scenario's value.
