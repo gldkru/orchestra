@@ -9,6 +9,7 @@ mod config;
 mod event;
 mod flow;
 mod model;
+mod queue;
 mod reducer;
 mod schedule;
 mod state;

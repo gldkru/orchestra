@@ -2,7 +2,7 @@
 //! horizon, determinism, and fault statistics against their exact laws.
 
 use orchestra_core::sim::presets::{chaos, config, task};
-use orchestra_core::sim::{Behavior, Scenario, run};
+use orchestra_core::sim::{Behavior, Scenario, run, run_checked};
 use orchestra_core::Tier;
 
 /// Every reachable state satisfies I1-I10 and every task terminates, under
@@ -16,6 +16,20 @@ fn chaos_runs_are_safe_and_live() {
         let (_, m) = run(&sc).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(m.landed + m.cancelled, m.tasks, "seed {seed}");
         assert!(m.landed > 0, "seed {seed}: nothing landed");
+    }
+}
+
+/// The indexes are maintained from the tasks each step touched; a missed
+/// change would make them drift from what the state says.
+#[test]
+fn chaos_index_matches_a_rebuild_after_every_step() {
+    for seed in 1..=10 {
+        run_checked(&chaos(seed, 60), |s, _| {
+            let mut fresh = s.clone();
+            fresh.rebuild();
+            if fresh.idx == s.idx { Ok(()) } else { Err(format!("index drifted: {:?}\nrebuilt: {:?}", s.idx, fresh.idx)) }
+        })
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
 

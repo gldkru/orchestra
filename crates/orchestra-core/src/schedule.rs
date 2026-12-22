@@ -4,14 +4,17 @@
 use crate::event::Effect;
 use crate::flow::{lost_reviewer, lost_worker, rework};
 use crate::model::*;
+use crate::queue::Class;
 use crate::reducer::stop_session;
-use crate::state::{Pending, State, claims_overlap};
+use crate::state::{Key, Pending, State, claims_overlap};
 use crate::Config;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::ops::Bound::{self, Excluded, Unbounded};
+use std::sync::Arc;
 
-/// Phases whose tasks may hold claims (Queued only with a workspace).
-const HOLDING: [Phase; 11] = [
-    Phase::Queued,
+/// Phases whose tasks hold claims; queued ones only with a workspace.
+const HOLDING: [Phase; 10] = [
     Phase::Provisioning,
     Phase::Starting,
     Phase::Running,
@@ -49,41 +52,104 @@ pub(crate) fn admit(s: &mut State, cfg: &Config) {
             start_reviewer(s, cfg, ix, &profile);
         }
     }
-    // Claim holders, collected once per pass: O(T + Q*H), not O(Q*T).
+    admit_queued(s, cfg, cap);
+}
+
+/// Classes a pass has to resume inside, at their first task after `cursor`.
+type Resumed = BinaryHeap<Reverse<(Key, Arc<Class>)>>;
+
+fn after(cursor: Option<Key>) -> (Bound<Key>, Bound<Key>) {
+    (cursor.map_or(Unbounded, Excluded), Unbounded)
+}
+
+fn resume(resumed: &mut Resumed, s: &State, class: Arc<Class>, cursor: Option<Key>) {
+    if let Some(&key) = s.idx.queue.ready.get(&class).and_then(|set| set.range(after(cursor)).next()) {
+        resumed.push(Reverse((key, class)));
+    }
+}
+
+/// The next queued task in scheduling order: the first of a class not seen
+/// yet in this pass, or the next one of a class already seen. Profile groups
+/// without capacity are not read at all.
+fn next_queued(
+    s: &State,
+    cfg: &Config,
+    cap: &Capacity,
+    refused: &[Arc<Class>],
+    resumed: &mut Resumed,
+    cursor: Option<Key>,
+) -> Option<(Key, Arc<Class>)> {
+    let open = |profile: &str, wake: bool| cap.free(cfg, profile) && !refused.iter().any(|c| c.wake == wake && c.profile == profile);
+    while resumed.peek().is_some_and(|Reverse((key, c))| cursor >= Some(*key) || !open(&c.profile, c.wake)) {
+        resumed.pop();
+    }
+    let head = s
+        .idx
+        .queue
+        .heads
+        .iter()
+        .filter(|((profile, wake), _)| open(profile, *wake))
+        .filter_map(|(_, heads)| heads.range(after(cursor)).next())
+        .min_by_key(|(key, _)| **key);
+    if let Some(Reverse((key, _))) = resumed.peek()
+        && head.is_none_or(|(h, _)| key < h)
+    {
+        return resumed.pop().map(|Reverse(next)| next);
+    }
+    head.map(|(key, class)| (*key, class.clone()))
+}
+
+/// Start queued work in scheduling order. Within a pass capacity only
+/// shrinks and claim holders only grow, so what is found blocked stays so: a
+/// refusal closes its profile group, a claimed class is not resumed, and the
+/// pass ends as soon as capacity is used up.
+fn admit_queued(s: &mut State, cfg: &Config, mut cap: Capacity) {
+    s.flush();
+    if !cap.any_free() || s.idx.queue.ready.is_empty() {
+        return;
+    }
+    // Claim holders, collected once per pass.
     let mut holders: Vec<TaskIx> = HOLDING
         .iter()
-        .filter(|p| **p != Phase::Queued)
         .flat_map(|p| s.in_phase(*p))
-        .chain(s.in_phase(Phase::Queued).filter(|ix| s.task(*ix).workspace.is_some()))
         .filter(|ix| !s.task(*ix).spec.claims.is_empty())
+        .chain(s.idx.queue.holding.iter().copied())
         .collect();
-    let queued: Vec<TaskIx> = s.in_phase(Phase::Queued).collect();
-    for ix in queued {
-        if !cap.any_free() {
-            break;
-        }
-        // Cheap capacity test before the dependency and claim scan.
-        let t = s.task(ix);
-        let profile = t.worker.map_or(t.profile.as_str(), |w| s.sessions[&w].profile.as_str());
-        if !cap.free(cfg, profile) || !ready(s, ix, &holders) {
-            continue;
-        }
-        match s.task(ix).worker {
-            // An idle session waits with the rework: wake it.
-            Some(w) => {
-                let profile = s.sessions[&w].profile.clone();
-                if reserve(s, cfg, &mut cap, &profile, false) {
-                    wake(s, ix, w);
-                }
-            }
-            None => {
-                let profile = s.task(ix).profile.clone();
-                if reserve(s, cfg, &mut cap, &profile, true) {
-                    let fresh = s.task(ix).workspace.is_none();
-                    start_worker(s, cfg, ix, &profile);
-                    if fresh && !s.task(ix).spec.claims.is_empty() {
-                        holders.push(ix);
+    // One class of each (profile, wake) that `reserve` refused.
+    let mut refused: Vec<Arc<Class>> = Vec::new();
+    let mut cursor = None;
+    let mut resumed = Resumed::new();
+    while cap.any_free() {
+        let Some((key, class)) = next_queued(s, cfg, &cap, &refused, &mut resumed, cursor) else { break };
+        cursor = Some(key);
+        let ix = key.3;
+        match claim_block(s, ix, &class.claims, &holders) {
+            Blocked::Class => {}
+            Blocked::Task => resume(&mut resumed, s, class, cursor),
+            Blocked::No if !reserve(s, cfg, &mut cap, &class.profile, !class.wake) => refused.push(class),
+            Blocked::No => {
+                match s.task(ix).worker {
+                    // An idle session waits with the rework: wake it.
+                    Some(w) => wake(s, ix, w),
+                    None => {
+                        let fresh = s.task(ix).workspace.is_none();
+                        start_worker(s, cfg, ix, &class.profile);
+                        if fresh && !s.task(ix).spec.claims.is_empty() {
+                            holders.push(ix);
+                        }
                     }
+                }
+                s.flush();
+                // Parking moves a second task to another class: what was
+                // resumed may name it where it no longer is, and may not lead
+                // to where it went. Resume every class afresh.
+                if std::mem::take(&mut cap.parked) {
+                    resumed.clear();
+                    for class in s.idx.queue.ready.keys() {
+                        resume(&mut resumed, s, class.clone(), cursor);
+                    }
+                } else {
+                    resume(&mut resumed, s, class, cursor);
                 }
             }
         }
@@ -104,24 +170,33 @@ fn wake(s: &mut State, ix: TaskIx, session: SessionId) {
     s.set_phase(ix, Phase::Running);
 }
 
-/// Dependencies met and claims free against `holders`.
-fn ready(s: &State, ix: TaskIx, holders: &[TaskIx]) -> bool {
-    let t = s.task(ix);
-    if !t.after.iter().all(|d| s.task(*d).phase == Phase::Landed) {
-        return false;
+enum Blocked {
+    No,
+    /// By a holder outside `ix`'s stack; others with these claims may pass.
+    Task,
+    /// By a holder outside any stack: nothing with these claims passes.
+    Class,
+}
+
+/// Whether `claims`, wanted by `ix`, are taken by one of `holders`.
+fn claim_block(s: &State, ix: TaskIx, claims: &[String], holders: &[TaskIx]) -> Blocked {
+    let mut blocked = Blocked::No;
+    if claims.is_empty() {
+        return blocked;
     }
-    if let Some(p) = t.stacked_on
-        && s.task(p).head.is_none()
-    {
-        return false;
-    }
-    if t.holds_claims() || t.spec.claims.is_empty() {
-        return true;
-    }
-    !holders.iter().any(|&other| {
+    for &other in holders {
         let o = s.task(other);
-        other != ix && t.spec.claims.iter().any(|a| o.spec.claims.iter().any(|b| claims_overlap(a, b))) && !related(s, ix, other)
-    })
+        if !claims.iter().any(|a| o.spec.claims.iter().any(|b| claims_overlap(a, b))) {
+            continue;
+        }
+        if o.stacked_on.is_none() && s.children(other).is_empty() {
+            return Blocked::Class;
+        }
+        if !related(s, ix, other) {
+            blocked = Blocked::Task;
+        }
+    }
+    blocked
 }
 
 /// Stacked ancestors and descendants share files by construction.
@@ -144,11 +219,13 @@ struct Capacity {
     active: HashMap<String, u32>,
     max_active: HashMap<String, u32>,
     provider: HashMap<String, u32>,
+    /// A reservation stopped an idle session since this was last cleared.
+    parked: bool,
 }
 
 impl Capacity {
     fn new(s: &State, cfg: &Config) -> Self {
-        let mut c = Capacity { total: HashMap::new(), active: HashMap::new(), max_active: HashMap::new(), provider: HashMap::new() };
+        let mut c = Capacity { total: HashMap::new(), active: HashMap::new(), max_active: HashMap::new(), provider: HashMap::new(), parked: false };
         for p in &cfg.pools {
             c.total.insert(p.name.clone(), 0);
             c.active.insert(p.name.clone(), 0);
@@ -200,6 +277,7 @@ fn reserve(s: &mut State, cfg: &Config, cap: &mut Capacity, profile: &str, new_s
                 return false;
             }
             *total -= 1; // the parked session was idle: active is unchanged
+            cap.parked = true;
         }
         *total += 1;
     }

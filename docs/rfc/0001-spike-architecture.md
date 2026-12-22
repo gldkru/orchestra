@@ -134,13 +134,20 @@ performs no I/O. Consequences used throughout:
 
 ## 7. Performance
 
-Measured on Worker (x86_64, 16 cores, load ~31), `orchestra sim --bench`:
+Admission does not walk the backlog. Queued tasks are indexed by what can
+block them: an unmet dependency or stacked parent, else their profile
+(idle session or new one) and claim set. A pass skips a pool without
+capacity whole, reads one task per claim set until it starts work, and
+ends when capacity is used up.
 
-| Scenario | Tasks | Events | Events/s |
-|---|---|---|---|
-| chaos (all faults) | 100 | 9.6k | 65k (31k with invariants every step) |
-| chaos | 1000 | 46k | 11.7k |
-| dag (fan-in, no faults) | 2000 | 28k | 25k |
+Measured on x86_64, 24 threads, `orchestra sim --bench`, best of 3:
+
+| Scenario | Tasks | Events | Events/s | before the index |
+|---|---|---|---|---|
+| chaos (all faults) | 100 | 5.2k | 707k (376k with invariants every step) | 320k |
+| chaos | 1000 | 49k | 621k | 43k |
+| chaos, horizon raised | 3000 | 145k | 475k | 15k |
+| dag (fan-in, no faults) | 2000 | 28k | 523k | 47k |
 
 A real deployment sees tens of events per minute; the engine cost is noise.
 The budget is spent on simulation breadth instead.

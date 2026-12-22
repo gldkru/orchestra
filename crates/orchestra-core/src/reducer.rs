@@ -57,6 +57,7 @@ fn apply_inner(s: &mut State, cfg: &Config, now: Ts, ev: &Event) -> Result<Outco
         signal => flow::signal(s, cfg, signal, &mut notes),
     }
     schedule::progress(s, cfg);
+    s.flush();
     Ok(Outcome { effects: std::mem::take(&mut s.out), notes })
 }
 
@@ -64,6 +65,7 @@ fn apply_inner(s: &mut State, cfg: &Config, now: Ts, ev: &Event) -> Result<Outco
 pub fn admit(s: &mut State, cfg: &Config) -> Outcome {
     s.out.clear();
     schedule::admit(s, cfg);
+    s.flush();
     Outcome { effects: std::mem::take(&mut s.out), notes: Vec::new() }
 }
 

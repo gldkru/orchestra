@@ -141,7 +141,11 @@ pub fn run(sc: &Scenario) -> Result<(State, Metrics), String> {
 
 /// `check = false` skips the per-step invariant checks (benchmarking).
 pub fn run_with(sc: &Scenario, check: bool) -> Result<(State, Metrics), String> {
-    let invariants_check = |s: &State, cfg: &Config| if check { invariants::check(s, cfg) } else { Ok(()) };
+    run_checked(sc, |s, cfg| if check { invariants::check(s, cfg) } else { Ok(()) })
+}
+
+/// Run with `check` called after every applied event and every admission.
+pub fn run_checked(sc: &Scenario, mut check: impl FnMut(&State, &Config) -> Result<(), String>) -> Result<(State, Metrics), String> {
     sc.config.validate()?;
     let mut w = world::World::new(sc);
     let mut s = State::new(&sc.config);
@@ -157,7 +161,7 @@ pub fn run_with(sc: &Scenario, check: bool) -> Result<(State, Metrics), String> 
         if dirty && w.peek_t().is_none_or(|t| t > last_t) {
             dirty = false;
             let out = admit(&mut s, &sc.config);
-            invariants_check(&s, &sc.config).map_err(|e| format!("safety at t={last_t} after admission: {e}"))?;
+            check(&s, &sc.config).map_err(|e| format!("safety at t={last_t} after admission: {e}"))?;
             observe(&s, &mut m);
             emit(&mut w, &mut m, &mut hash, last_t, &out.effects);
             continue;
@@ -176,7 +180,7 @@ pub fn run_with(sc: &Scenario, check: bool) -> Result<(State, Metrics), String> 
         dirty = true;
         m.events += 1;
         m.notes += out.notes.len() as u64;
-        invariants_check(&s, &sc.config).map_err(|e| format!("safety at t={t} after {ev:?}: {e}"))?;
+        check(&s, &sc.config).map_err(|e| format!("safety at t={t} after {ev:?}: {e}"))?;
         emit(&mut w, &mut m, &mut hash, t, &out.effects);
         if s.count_phase(Phase::Landed) + s.count_phase(Phase::Cancelled) == s.tasks.len() {
             m.makespan = t;

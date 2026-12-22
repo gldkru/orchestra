@@ -3,6 +3,7 @@
 
 use crate::event::{Effect, Outgoing};
 use crate::model::*;
+use crate::queue::Queue;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -31,6 +32,7 @@ pub struct Index {
     branches: HashMap<String, TaskIx>,
     by_phase: Vec<BTreeSet<Key>>,
     children: HashMap<TaskIx, Vec<TaskIx>>,
+    pub(crate) queue: Queue,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,28 @@ impl State {
             }
         }
         self.idx = idx;
+        let mut queue = Queue::default();
+        for ix in 0..self.tasks.len() as TaskIx {
+            queue.place(self, ix);
+        }
+        self.idx.queue = queue;
+    }
+
+    /// Re-index the queued work among the tasks touched since the last call.
+    pub(crate) fn flush(&mut self) {
+        if self.idx.queue.dirty.is_empty() {
+            return;
+        }
+        let mut queue = std::mem::take(&mut self.idx.queue);
+        let mut behind = Vec::new();
+        while let Some(ix) = queue.dirty.pop() {
+            queue.place(self, ix);
+            behind.extend(queue.behind(ix));
+            for w in behind.drain(..) {
+                queue.place(self, w);
+            }
+        }
+        self.idx.queue = queue;
     }
 
     pub fn task_ix(&self, key: &str) -> Option<TaskIx> {
@@ -100,7 +124,9 @@ impl State {
         &self.tasks[ix as usize]
     }
 
+    /// The only way to change a task in place: it marks the task for re-indexing.
     pub fn task_mut(&mut self, ix: TaskIx) -> &mut Task {
+        self.idx.queue.dirty.push(ix);
         &mut self.tasks[ix as usize]
     }
 
@@ -126,6 +152,7 @@ impl State {
             self.idx.children.entry(p).or_default().push(ix);
         }
         self.tasks.push(task);
+        self.idx.queue.dirty.push(ix);
         ix
     }
 
@@ -140,6 +167,7 @@ impl State {
         t.phase = phase;
         t.since = now;
         self.idx.by_phase[phase as usize].insert(key(t, ix));
+        self.idx.queue.dirty.push(ix);
     }
 
     pub fn emit(&mut self, effect: Effect, pending: Pending) -> EffectId {
@@ -234,7 +262,7 @@ impl State {
     }
 }
 
-fn key(t: &Task, ix: TaskIx) -> Key {
+pub(crate) fn key(t: &Task, ix: TaskIx) -> Key {
     (t.rank, Reverse(t.level), t.created, ix)
 }
 

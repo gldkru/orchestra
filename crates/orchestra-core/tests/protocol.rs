@@ -127,6 +127,35 @@ fn human_gate_blocks_the_merge_queue_until_approved() {
     assert_eq!(h.phase("a"), Phase::Enqueued);
 }
 
+/// Parking changes what a queued task needs (a new session, not a wake) in
+/// the middle of an admission pass. The parked task must be admitted as what
+/// it is now, or the pool's session cap is broken.
+#[test]
+fn a_task_parked_during_admission_needs_a_session_slot_again() {
+    let mut cfg = config(3, 3, 1, &[]);
+    cfg.engine.park_idle_after_secs = 20;
+    let mut h = H::new(cfg);
+    let at = |key: &str, priority: &str| TaskSpec { priority: Some(priority.into()), ..task(key, Tier::S) };
+    add(&mut h, vec![at("a", "p0"), at("b", "p3"), at("e", "p2")]).unwrap();
+    h.send(Event::Hold { name: "h".into(), pool: Some("work".into()), enqueue: false, reason: "r".into() }).unwrap();
+    // a and b queue for rework with idle sessions, b the longest idle of the two.
+    h.done("b", |r| r.dirty = true);
+    h.done("a", |r| r.dirty = true);
+    for _ in 0..30 {
+        h.send(Event::Tick).unwrap();
+    }
+    // e is idle too, but not yet long enough to be parked.
+    h.send(Event::Ask { session: h.worker("e"), question: "?".into() }).unwrap();
+    add(&mut h, vec![at("c", "p1"), at("d", "p1")]).unwrap();
+    h.send(Event::Release { name: "h".into() }).unwrap();
+    // a wakes, c takes the slot of b's parked session, then nothing is left.
+    assert_eq!(h.phase("a"), Phase::Running);
+    assert_eq!(h.phase("c"), Phase::Running);
+    assert_eq!(h.phase("d"), Phase::Queued);
+    assert_eq!(h.phase("b"), Phase::Queued);
+    assert_eq!(h.s.sessions.len(), 3);
+}
+
 #[test]
 fn holds_stop_admission_and_enqueue() {
     let mut h = H::new(config(2, 2, 1, &[]));
