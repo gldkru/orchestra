@@ -11,13 +11,16 @@
   `host` (pressure).
 - A review pass and a human approval hold for a patch, not for a task
   (RFC 0002 §4); git decides whether a patch is the same (RFC 0004 §2.3).
-- Tests: analytic 6, protocol 25, stochastic 5, golden 3, runtime 10,
-  locktender adapter 5, run and other adapters 18.
+- Tests: analytic 6, protocol 35, calibration 8, stochastic 5, golden 3,
+  runtime 10, locktender adapter 5, run and other adapters 18.
 - Engine speed (`sim --bench`, 24 threads): 707k events/s at 100 tasks, 621k
   at 1000, 523k on a 2000-task DAG.
 - Tried with real agents: two workers at once, a review return, a rebase that
-  kept its review. Merges were done by hand.
-- Next: a batch through the Locktender merge queue.
+  kept its review, an escalation returned with findings, landings through
+  Locktender. Not yet: a rejection by the queue.
+- This checkout is a Locktender project (slots 10, 11): `main` takes pushes
+  from the queue, so keep it free of uncommitted changes.
+- Next: more than two workers at once.
 
 ## Log
 
@@ -34,3 +37,4 @@
 - 2026-12-22: 0.2.0: the state is written with every batch and the log is never replayed; replay under changed rules had turned a landed task into an open one. A 0.1 database needs one step with the old binary (RFC 0004 §1.2).
 - 2026-12-22: first batch with two workers, on this backlog: one policy at a time, admission index, log compaction. 3 landed, $3.72, no session lost, no decision opened; review caught an I2 violation in the admission index. After a clean rebase the engine kept the review, confirmed with `git range-diff`. `stats` does not count waiting for a manual merge (backlog 3).
 - 2026-12-22: changelog, license file and a release workflow modelled on Locktender's (tag, CI, four targets, checksums, attestation); versions 0.1.0 (source only, `f528b9f`) and 0.2.0. The GitHub repository is public.
+- 2026-12-22: `stats` counts the wait for a merge by hand. Second batch, landed by Locktender (three batches, no rejection): `revise`, `sim --stats`, help for `queue`; $4.17, four review returns, one escalation. The batch ran on an engine built before the log compaction and the admission index: a leftover `CARGO_TARGET_DIR` made the install copy an old binary, so those two are not tried live yet.

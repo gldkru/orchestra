@@ -113,11 +113,11 @@ where the failure is now excluded:
 
 | Where | Coordinator | Worker |
 |---|---|---|
-| Engine (alone, partial, or shared) | 35 | 28 |
+| Engine (alone, partial, or shared) | 36 | 28 |
 | Queue only | 6 | 1 |
 | Adapter only | 1 | 2 |
 | Policy only | 1 | 1 |
-| Backlog | 4 | 5 |
+| Backlog | 3 | 5 |
 | Total | 47 | 37 |
 
 Of the ten most expensive coordinator classes (C-F31, F24, F39, F27, F28,

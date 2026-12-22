@@ -112,8 +112,8 @@ Changed your mind while a task is under way? Edit its brief, then `orchestra rev
 
 | Tier | Setup | Expectation |
 |---|---|---|
-| **1: tried with real agents** | One machine, Orca with `omp` agents, two workers and one reviewer at a time, merges by hand, cost from the `omp` poll | The path to start with |
-| **2: covered by tests only** | The Locktender hand-over from this version, more than two workers at once, other Orca agents, pauses on a rate limit or a loaded host | Expect rough edges |
+| **1: tried with real agents** | One machine, Orca with `omp` agents, two workers and one reviewer at a time, merges by hand or through Locktender 0.3, cost from the `omp` poll | The path to start with |
+| **2: covered by tests only** | A rejection by Locktender, more than two workers at once, other Orca agents, pauses on a rate limit or a loaded host | Expect rough edges |
 | **Not supported** | Workers on another machine | See the [backlog](docs/POST_SPIKE_BACKLOG.md) |
 
 Agents run with your user's rights. Orchestra does not sandbox them.
