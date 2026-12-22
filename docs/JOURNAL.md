@@ -8,7 +8,7 @@
 - Local by design: `.orchestra/` in the project, `orchestra run` returns when
   somebody is needed, no daemon. Adapters ship in the binary: Orca (sessions
   on this machine), Locktender (merge queue).
-- Tests: analytic 6, protocol 16, stochastic 4, golden 3, runtime 5,
+- Tests: analytic 6, protocol 18, stochastic 4, golden 3, runtime 5,
   locktender adapter 5, run and Orca adapter 9.
 - Engine speed (`sim --bench`, loaded 16-core host): 65k events/s at 100
   tasks, 12k at 1000, 25k on a 2000-task DAG.
@@ -22,3 +22,4 @@
 - 2026-12-22: enqueue pins the approved head (`locktender enqueue --head`).
 - 2026-12-22: `[[polls]]` and config reload in `orchestra run`; the adapter's `watch` loop is gone.
 - 2026-12-22: no daemon: `.orchestra/` per project, `run` returns for decisions; git checks and hand-over (`[repo]`); Orca adapter rewritten against the real CLI (idempotent launch, own review checkout, liveness); adapters in the binary.
+- 2026-12-22: help text for `cancel` and `release`; backlog renumbered 1-7; protocol test count 18.

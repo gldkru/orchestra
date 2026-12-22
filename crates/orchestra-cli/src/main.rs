@@ -59,6 +59,7 @@ enum Cmd {
         #[arg(long)]
         findings: Option<String>,
     },
+    /// Cancel a task; its unfinished dependents go to the coordinator.
     Cancel { task: String },
     /// Stop admission in a pool (or all) and optionally merge-queue admission.
     Hold {
@@ -70,6 +71,7 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
+    /// Lift the hold with this name.
     Release { name: String },
     /// Agent-side signals; the session id comes from `ORCHESTRA_SESSION`.
     Report {
