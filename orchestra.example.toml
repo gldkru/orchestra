@@ -79,6 +79,7 @@ tick_secs = 30
 max_parallel = 8
 max_attempts = 5
 backoff_secs = 10
+# keep_events = 20000     # audit log and settled effects kept; 0 = all
 
 # Reports are checked against this project's git: the commit exists, it is the
 # branch tip, nothing is uncommitted, the branch adds something.

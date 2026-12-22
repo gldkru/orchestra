@@ -30,7 +30,7 @@ fn handles(all: bool) -> String {
 
 fn open(dir: &Path, extra: &str) -> (FileConfig, Store) {
     let fc = FileConfig::parse(&format!("{POLICY}\n{extra}"), &dir.join("orchestra.toml")).unwrap();
-    let store = Store::open(&dir.join("o.db"), fc.engine.clone()).unwrap();
+    let store = Store::open(&dir.join("o.db"), fc.engine.clone(), fc.runtime.keep_events).unwrap();
     (fc, store)
 }
 
@@ -102,7 +102,100 @@ fn the_log_is_never_replayed() {
     // Up to 0.1 the state could lag behind the log.
     db.execute("DELETE FROM snapshot", []).unwrap();
     let fc = FileConfig::parse(POLICY, &dir.path().join("orchestra.toml")).unwrap();
-    assert!(Store::open(&dir.path().join("o.db"), fc.engine).err().unwrap().to_string().contains("before 0.2"));
+    assert!(Store::open(&dir.path().join("o.db"), fc.engine, 0).err().unwrap().to_string().contains("before 0.2"));
+}
+
+/// `(events, oldest seq, newest seq)` of the log.
+fn log_span(dir: &Path) -> (i64, i64, i64) {
+    let db = rusqlite::Connection::open(dir.join("o.db")).unwrap();
+    db.query_row("SELECT COUNT(*), MIN(seq), MAX(seq) FROM events", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+}
+
+/// One logged event per batch; the clock stands still, so no watchdog fires.
+fn ticks(store: &mut Store, n: usize) {
+    for _ in 0..n {
+        store.submit(10, &[Event::Tick]).unwrap();
+    }
+}
+
+#[test]
+fn the_log_is_cut_back_when_a_tenth_over_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!("[runtime]\nkeep_events = 20\n{}", handles(true));
+    let (fc, mut store) = open(dir.path(), &config);
+    store.submit(1, &[Event::AddTasks { tasks: vec![task("a", Tier::S)] }]).unwrap();
+    executor::drain(&mut store, &fc, 2).unwrap();
+    executor::drain(&mut store, &fc, 3).unwrap();
+    assert!(!store.outbox(true).unwrap().is_empty());
+    let (_, _, newest) = log_span(dir.path());
+    ticks(&mut store, 22 - newest as usize);
+    assert_eq!(log_span(dir.path()), (22, 1, 22), "a tenth over is allowed");
+    ticks(&mut store, 1);
+    assert_eq!(log_span(dir.path()), (20, 4, 23));
+    assert!(store.outbox(true).unwrap().is_empty(), "settled before the deleted events");
+    ticks(&mut store, 100);
+    let (len, first, last) = log_span(dir.path());
+    assert!((20..=22).contains(&len), "{len}");
+    assert_eq!((last, last - first + 1), (123, len), "seq goes on");
+
+    let before = store.state().clone();
+    drop(store);
+    let (_, mut store) = open(dir.path(), &config);
+    assert_eq!(store.state(), &before);
+    ticks(&mut store, 1);
+    assert_eq!(log_span(dir.path()).2, 124);
+}
+
+#[test]
+fn compaction_keeps_unsettled_effects_and_what_they_wait_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = "[runtime]\nkeep_events = 5\nbackoff_secs = 1\n";
+    let flaky_stop = "[handles.stop_session]\ncmd = [\"sh\", \"-c\", \"exit 75\"]\n";
+    let ok: String = handles(true).split("[handles.").filter(|h| !h.is_empty() && !h.starts_with("stop_session")).map(|h| format!("[handles.{h}")).collect();
+    let (fc, mut store) = open(dir.path(), &format!("{limit}{ok}{flaky_stop}"));
+    store.submit(1, &[Event::AddTasks { tasks: vec![task("a", Tier::S), task("b", Tier::S)] }]).unwrap();
+    executor::drain(&mut store, &fc, 2).unwrap();
+    executor::drain(&mut store, &fc, 3).unwrap();
+    store.submit(4, &[Event::Cancel { task: "a".into() }]).unwrap();
+    executor::drain(&mut store, &fc, 5).unwrap();
+    ticks(&mut store, 30);
+    let ops = |store: &Store| -> Vec<(String, String)> { store.outbox(true).unwrap().into_iter().map(|r| (r.op, r.status)).collect() };
+    let row = |op: &str, status: &str| (op.to_string(), status.to_string());
+    assert_eq!(
+        ops(&store),
+        [row("create_workspace", "done"), row("start_session", "done"), row("stop_session", "pending"), row("remove_workspace", "pending")],
+        "b's settled effects are gone, a's history is whole"
+    );
+
+    drop(store);
+    let (fc, mut store) = open(dir.path(), &format!("{limit}{}", handles(true)));
+    executor::drain(&mut store, &fc, 100).unwrap();
+    executor::drain(&mut store, &fc, 101).unwrap();
+    assert!(store.outbox(false).unwrap().is_empty(), "both ran, in order");
+    ticks(&mut store, 30);
+    assert!(store.outbox(true).unwrap().is_empty());
+}
+
+#[test]
+fn keep_events_zero_keeps_everything_and_a_0_2_0_outbox_is_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fc, mut store) = open(dir.path(), &format!("[runtime]\nkeep_events = 0\n{}", handles(true)));
+    store.submit(1, &[Event::AddTasks { tasks: vec![task("a", Tier::S)] }]).unwrap();
+    executor::drain(&mut store, &fc, 2).unwrap();
+    executor::drain(&mut store, &fc, 3).unwrap();
+    ticks(&mut store, 30);
+    let (len, first, _) = log_span(dir.path());
+    assert!(len > 30 && first == 1);
+    let rows = store.outbox(true).unwrap().len();
+    drop(store);
+
+    let db = rusqlite::Connection::open(dir.path().join("o.db")).unwrap();
+    db.execute("ALTER TABLE outbox DROP COLUMN settled", []).unwrap();
+    let (_, mut store) = open(dir.path(), "[runtime]\nkeep_events = 5\n");
+    assert_eq!(store.outbox(true).unwrap().len(), rows, "opening deletes nothing");
+    ticks(&mut store, 1);
+    assert_eq!(log_span(dir.path()).0, 5);
+    assert!(store.outbox(true).unwrap().iter().all(|r| r.status != "done"));
 }
 
 #[test]

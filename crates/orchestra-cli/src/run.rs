@@ -32,6 +32,7 @@ pub fn run(mut fc: FileConfig, mut store: Store, once: bool, json: bool) -> Resu
     let mut edited = None;
     loop {
         if let Some(new) = reload(&fc, &mut edited) {
+            store.keep_events = new.runtime.keep_events;
             store.switch_policy(new.engine.clone())?;
             next_tick = 0;
             next_poll = vec![0; new.polls.len()];

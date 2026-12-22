@@ -1,6 +1,6 @@
-//! SQLite (WAL) store: the state, an append-only event log for audit and a
-//! transactional effect outbox. One `BEGIN IMMEDIATE` per batch: events,
-//! resulting effects and the state commit together or not at all.
+//! SQLite (WAL) store: the state, an event log for audit and a transactional
+//! effect outbox. One `BEGIN IMMEDIATE` per batch: events, resulting effects,
+//! the state and the compaction of the log commit together or not at all.
 
 use anyhow::{Context, Result, bail};
 use orchestra_core::{Config, Event, Outcome, Outgoing, State, Ts, admit, apply};
@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS outbox (
   attempts INTEGER NOT NULL DEFAULT 0,
   next_at INTEGER NOT NULL DEFAULT 0,
   lease_until INTEGER NOT NULL DEFAULT 0,
-  error TEXT
+  error TEXT,
+  settled INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox (status, next_at);
 CREATE INDEX IF NOT EXISTS outbox_task ON outbox (task, id);
@@ -53,10 +54,12 @@ pub struct Store {
     running: bool,
     /// `(old, new)` fingerprints when this store switched the recorded policy.
     pub policy_change: Option<(String, String)>,
+    /// Events the log is compacted to; 0 = keep all (RFC 0004 §1.4).
+    pub keep_events: u64,
 }
 
 impl Store {
-    pub fn open(path: &Path, cfg: Config) -> Result<Self> {
+    pub fn open(path: &Path, cfg: Config, keep_events: u64) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -64,9 +67,28 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         let state = State::new(&cfg);
         let run_lock = path.with_extension("run");
-        let mut store = Store { conn, cfg, state, seq: -1, run_lock, running: false, policy_change: None };
+        let mut store = Store { conn, cfg, state, seq: -1, run_lock, running: false, policy_change: None, keep_events };
         store.refresh()?;
+        store.add_settled_column()?;
         Ok(store)
+    }
+
+    /// A database of 0.2.0 has no `outbox.settled`. Its settled rows get 0:
+    /// older than any event.
+    fn add_settled_column(&mut self) -> Result<()> {
+        let missing = |conn: &Connection| {
+            conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'settled')", [], |r| r.get::<_, bool>(0))
+        };
+        if missing(&self.conn)? {
+            self.locked(|s| {
+                // Another process may have added it while this one waited.
+                if missing(&s.conn)? {
+                    s.conn.execute_batch("ALTER TABLE outbox ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Become the project's `run`: take its lock, which lasts as long as the
@@ -255,8 +277,36 @@ impl Store {
             self.conn
                 .prepare_cached("INSERT INTO snapshot (id, seq, json) VALUES (1, ?1, ?2) ON CONFLICT(id) DO UPDATE SET seq = ?1, json = ?2")?
                 .execute(params![self.seq, serde_json::to_string(&self.state)?])?;
+            self.compact()?;
         }
         Ok(Submitted { results, effects })
+    }
+
+    /// Once the log is more than a tenth over `keep_events`, cut it back to
+    /// that, with the outbox rows settled before the deleted events. The
+    /// newest event stays, so `seq` is never reused.
+    fn compact(&self) -> Result<()> {
+        let keep = self.keep_events;
+        if keep == 0 {
+            return Ok(());
+        }
+        // Only the oldest events are ever deleted, so the log has no gaps.
+        let first: i64 = self.conn.prepare_cached("SELECT MIN(seq) FROM events")?.query_row([], |r| r.get(0))?;
+        if (self.seq - first + 1) as u64 <= keep.saturating_add(keep / 10) {
+            return Ok(());
+        }
+        let cut = self.seq - keep as i64;
+        self.conn.prepare_cached("DELETE FROM events WHERE seq <= ?1")?.execute([cut])?;
+        // A row that an unsettled one of its task comes after stays.
+        self.conn
+            .prepare_cached(
+                "DELETE FROM outbox AS o
+                 WHERE status IN ('done', 'failed') AND settled < ?1
+                   AND NOT EXISTS (SELECT 1 FROM outbox AS u WHERE u.task = o.task AND u.id > o.id
+                                   AND u.status IN ('pending', 'inflight', 'manual'))",
+            )?
+            .execute([cut])?;
+        Ok(())
     }
 
     /// Lease up to `limit` runnable effects (pending and due, or in flight
@@ -300,8 +350,8 @@ impl Store {
     pub fn settle(&mut self, now: Ts, id: u64, status: &str, error: Option<&str>, event: Option<Event>) -> Result<Option<Submitted>> {
         self.locked(|s| {
             s.conn
-                .prepare_cached("UPDATE outbox SET status = ?2, error = ?3 WHERE id = ?1")?
-                .execute(params![id as i64, status, error])?;
+                .prepare_cached("UPDATE outbox SET status = ?2, error = ?3, settled = ?4 WHERE id = ?1")?
+                .execute(params![id as i64, status, error, s.seq])?;
             // Untracked effects (notifications, nudges) report nothing.
             match event.filter(|_| s.state.pending.contains_key(&id)) {
                 Some(ev) => Ok(Some(s.submit_locked(now, &[ev])?)),

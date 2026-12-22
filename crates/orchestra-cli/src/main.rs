@@ -401,7 +401,7 @@ fn open_store(fc: &FileConfig) -> Result<Store> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    Store::open(&db, fc.engine.clone())
+    Store::open(&db, fc.engine.clone(), fc.runtime.keep_events)
 }
 
 /// The engine compares heads as text; a person may type a short one.

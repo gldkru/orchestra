@@ -10,8 +10,8 @@ process (CLI calls from agents, `orchestra run`, the coordinator).
 | Table | Content |
 |---|---|
 | `snapshot(seq, json)` | The current `State` and the last event it covers. |
-| `events(seq, at, admit, json)` | Append-only log of *accepted* events with their timestamp, for audit; `admit` marks the last event of a batch, after which admission ran. |
-| `outbox(id, op, task, json, status, attempts, next_at, lease_until, error)` | Every emitted effect, keyed by effect id. |
+| `events(seq, at, admit, json)` | Log of *accepted* events with their timestamp, for audit, compacted from the old end (§1.4); `admit` marks the last event of a batch, after which admission ran. |
+| `outbox(id, op, task, json, status, attempts, next_at, lease_until, error, settled)` | Emitted effects, keyed by effect id; `settled` is the last event before the effect became `done` or `failed`. |
 | `meta(key, value)` | The recorded policy (JSON) and its fingerprint, what `run` has already reported. |
 
 ### 1.1 One transaction per batch
@@ -21,7 +21,8 @@ process (CLI calls from agents, `orchestra run`, the coordinator).
 1. load the state again if another process has changed it;
 2. `apply` each event; refused commands are reported and not logged;
 3. `admit` once, if an event was accepted;
-4. append accepted events, insert effects into the outbox, write the state;
+4. append accepted events, insert effects into the outbox, write the state,
+   compact the log if it is due (§1.4);
 5. commit.
 
 Events, their effects and the state commit together or not at all.
@@ -69,6 +70,26 @@ recorded: `[runtime]`, `[repo]` and the adapters of a CLI call come from the
 file it read, so that file must still parse. If the recorded JSON was written
 by an orchestra whose policy this one cannot read, the call uses its own
 policy, says so and records nothing.
+
+### 1.4 Compaction
+
+Nothing reads the log back (§1.2), so it is kept only as long as it is useful
+for an audit: `[runtime] keep_events` (default 20000, 0 = keep all). A batch
+that leaves the log more than a tenth over the limit deletes, in its own
+transaction,
+
+- the oldest events, down to the limit. The newest always stays: a process
+  notices another's batch by `MAX(seq)` (§1.1), so `seq` is never reused;
+- the `done` and `failed` outbox rows of effects settled before the newest
+  deleted event.
+
+An unsettled row is never deleted, nor a settled one while a later effect of
+the same task is unsettled: it waits behind that one (§2), and the history of
+a stuck task stays whole. Rows settled by 0.2.0, which did not record
+`settled`, count as older than any event.
+
+There is no `VACUUM`: the file does not shrink, SQLite reuses the free pages.
+`orchestra effects --all` lists only the rows still there.
 
 ## 2. Outbox execution
 

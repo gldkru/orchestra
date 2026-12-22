@@ -25,6 +25,8 @@ pub struct RuntimeConfig {
     pub lease_secs: u64,
     /// Markdown board rewritten after every change, if set.
     pub board: Option<PathBuf>,
+    /// Events the log is compacted to; 0 = keep all.
+    pub keep_events: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -38,6 +40,7 @@ impl Default for RuntimeConfig {
             backoff_secs: 15,
             lease_secs: 900,
             board: Some(".orchestra/BOARD.md".into()),
+            keep_events: 20_000,
         }
     }
 }
