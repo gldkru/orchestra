@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+- **`orchestra stats`** counts the wait for a merge by hand as waiting for a person, and the board says when a task waits for its hand-over to the merge queue. Merges finished before the upgrade are not counted.
+
 ## [0.2.0] - 2026-12-22
 
 Breaking: a 0.1 database needs one step with the old binary, and `[runtime] snapshot_every` is gone.

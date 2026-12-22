@@ -138,7 +138,8 @@ pub struct StatsView<'a> {
     pub cents: u32,
     /// Seconds all tasks together spent in each phase.
     pub phases: std::collections::BTreeMap<Phase, Ts>,
-    /// Of these, waiting for an answer, an approval or a decision.
+    /// Of these, waiting for an answer, an approval, a decision or, where
+    /// `enqueue` is done by hand, the merge.
     pub waiting_for_person: Ts,
     pub profiles: &'a std::collections::BTreeMap<String, Tally>,
 }
@@ -147,6 +148,7 @@ pub struct StatsView<'a> {
 pub fn stats(s: &State, now: Ts) -> StatsView<'_> {
     let mut phases = std::collections::BTreeMap::new();
     let mut leads = Vec::new();
+    let mut handover = 0;
     for t in &s.tasks {
         for (phase, secs) in &t.time_in {
             *phases.entry(*phase).or_default() += secs;
@@ -154,6 +156,7 @@ pub fn stats(s: &State, now: Ts) -> StatsView<'_> {
         if !t.phase.is_terminal() {
             *phases.entry(t.phase).or_default() += now.saturating_sub(t.since);
         }
+        handover += t.handover_secs + t.handover.map_or(0, |_| now.saturating_sub(t.since));
         leads.extend(t.landed_at.map(|at| at - t.created));
     }
     leads.sort_unstable();
@@ -162,7 +165,7 @@ pub fn stats(s: &State, now: Ts) -> StatsView<'_> {
         landed: leads.len(),
         lead_p50: (!leads.is_empty()).then(|| leads[(leads.len() - 1) / 2]),
         cents: s.tasks.iter().map(Task::cost).sum(),
-        waiting_for_person: [Phase::WaitingAnswer, Phase::AwaitingHuman, Phase::Escalated].iter().filter_map(|p| phases.get(p)).sum(),
+        waiting_for_person: handover + [Phase::WaitingAnswer, Phase::AwaitingHuman, Phase::Escalated].iter().filter_map(|p| phases.get(p)).sum::<Ts>(),
         phases,
         profiles: &s.tally,
     }
@@ -207,6 +210,7 @@ pub fn waiting_on(s: &State, t: &Task) -> String {
         Phase::InReview => "reviewer".into(),
         Phase::Approved => "merge-queue admission (parent, lane)".into(),
         Phase::AwaitingHuman => "human approval".into(),
+        Phase::Enqueued if t.handover.is_some() => "hand-over to the merge queue".into(),
         Phase::Enqueued => "merge queue".into(),
         Phase::Escalated => "coordinator: decision".into(),
         Phase::Landed | Phase::Cancelled => String::new(),

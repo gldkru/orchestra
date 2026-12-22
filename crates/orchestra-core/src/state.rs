@@ -164,6 +164,7 @@ impl State {
         }
         self.idx.by_phase[t.phase as usize].remove(&key(t, ix));
         *t.time_in.entry(t.phase).or_default() += now - t.since;
+        t.end_handover(now);
         t.phase = phase;
         t.since = now;
         self.idx.by_phase[phase as usize].insert(key(t, ix));

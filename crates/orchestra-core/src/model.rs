@@ -175,6 +175,12 @@ pub struct Task {
     /// Seconds in each phase left so far.
     #[serde(default)]
     pub time_in: BTreeMap<Phase, Ts>,
+    /// `enqueue` that nobody has confirmed yet; only while `Enqueued`.
+    #[serde(default)]
+    pub handover: Option<EffectId>,
+    /// Seconds in `Enqueued` before `enqueue` was confirmed.
+    #[serde(default)]
+    pub handover_secs: Ts,
     pub escalated_from: Option<Phase>,
     pub landed_at: Option<Ts>,
 }
@@ -183,6 +189,13 @@ impl Task {
     /// A task holds its claims while it owns a workspace or is in flight.
     pub fn holds_claims(&self) -> bool {
         !self.phase.is_terminal() && (self.phase != Phase::Queued || self.workspace.is_some())
+    }
+
+    /// The wait for `enqueue` is over: confirmed, or the task moved on.
+    pub(crate) fn end_handover(&mut self, now: Ts) {
+        if self.handover.take().is_some() {
+            self.handover_secs += now - self.since;
+        }
     }
 
     pub fn cost(&self) -> u32 {

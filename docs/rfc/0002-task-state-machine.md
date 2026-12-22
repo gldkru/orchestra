@@ -182,7 +182,9 @@ both grant the same amount again and return to the stage it left.
 
 The state counts seconds per phase for each task, and sessions, losses,
 returns, rejections, landings and cents per profile. `orchestra stats` reads
-them. They are part of the state, not computed from the log, which is never
+them. It also counts how long a task was `Enqueued` before its `enqueue` was
+confirmed: where a person merges by hand that is a wait for a person, with a
+queue adapter it is seconds. They are part of the state, not computed from the log, which is never
 replayed (RFC 0004 §1.2).
 
 ## 8. Decisions and resolutions

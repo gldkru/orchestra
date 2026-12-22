@@ -492,6 +492,36 @@ fn idle_session_exit_is_not_a_lost_attempt() {
     assert_eq!(h.phase("a"), Phase::InReview);
 }
 
+/// Without a merge queue `enqueue` is confirmed by the person who merges.
+#[test]
+fn a_merge_by_hand_counts_as_waiting_for_a_person() {
+    let mut h = H::new(config(2, 2, 1, &[]));
+    add(&mut h, vec![task("a", Tier::S)]).unwrap();
+    let enqueue = |h: &mut H| {
+        h.done("a", |_| {});
+        h.s.task(0).handover.unwrap()
+    };
+    let waited = |h: &H, now: Ts| view::stats(&h.s, now).waiting_for_person;
+    let first = enqueue(&mut h);
+    let t0 = h.t;
+    assert_eq!(waited(&h, t0 + 50), 50, "still waiting");
+
+    // Back to the worker unconfirmed: the wait ends with the phase.
+    h.t = t0 + 99;
+    let head = h.s.task(0).head.clone().unwrap();
+    h.send(Event::Rejected { branch: "task/a".into(), head, reason: Rejection::Other { reason: "no".into() } }).unwrap();
+    assert_eq!(waited(&h, h.t + 500), 100);
+
+    let second = enqueue(&mut h);
+    let t1 = h.t;
+    h.t = t1 + 9;
+    h.send(Event::EffectOk { effect: first, handle: None }).unwrap();
+    assert_eq!(waited(&h, t1 + 20), 120, "a late answer to the first one ends nothing");
+    h.t = t1 + 29;
+    h.send(Event::EffectOk { effect: second, handle: None }).unwrap();
+    assert_eq!(waited(&h, t1 + 5000), 130, "the queue's own time does not count");
+}
+
 #[test]
 fn landing_releases_everything() {
     let mut h = H::new(config(1, 1, 1, &[]));

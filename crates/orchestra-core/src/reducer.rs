@@ -181,6 +181,8 @@ pub(crate) fn add_tasks(s: &mut State, cfg: &Config, specs: &[TaskSpec]) -> Resu
             spent: BTreeMap::new(),
             cost_granted: 0,
             time_in: BTreeMap::new(),
+            handover: None,
+            handover_secs: 0,
             escalated_from: None,
             landed_at: None,
         });

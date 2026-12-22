@@ -176,7 +176,14 @@ fn effect_ok(s: &mut State, cfg: &Config, effect: EffectId, handle: Option<Strin
                 s.set_phase(task, Phase::Running);
             }
         }
-        Pending::Enqueue { .. } | Pending::Message { .. } | Pending::Stop { .. } | Pending::Remove { .. } | Pending::Fire => {}
+        Pending::Enqueue { task } => {
+            // An older `enqueue` may be confirmed after the task came back.
+            if s.task(task).handover == Some(effect) {
+                let now = s.now;
+                s.task_mut(task).end_handover(now);
+            }
+        }
+        Pending::Message { .. } | Pending::Stop { .. } | Pending::Remove { .. } | Pending::Fire => {}
     }
 }
 
