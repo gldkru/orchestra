@@ -29,7 +29,3 @@ it addresses.
    pool could gate them.
 9. **Project hygiene classes** (C-F45, W-F17, W-F18, W-F23, W-F35): rules in
    the brief includes; not engine work.
-10. **Bind landings to the enqueued head in the queue** (C-F22): Locktender
-    takes a branch and lands its tip. It needs `enqueue --head SHA` (refuse
-    or eject when the tip differs) and the head in the ticket; the adapter
-    then passes and reports it.

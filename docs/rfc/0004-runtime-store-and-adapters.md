@@ -137,9 +137,13 @@ Locktender delivers a plugin event once; a failed delivery is gone. Its
 results are read from `locktender status --json` (`branch_tickets`), and a
 failed pass is repaired by the next one.
 
-A ticket carries no enqueued head: `head_sha` is empty on a rejection and is
-the new `main` on a landing. A ticket also keeps its last verdict until the
-branch is enqueued again. `sync` therefore reads in this order:
+The adapter enqueues with `--head H` (Locktender newer than 0.2.0; H must be
+a full SHA), so the queue lands H or nothing: a branch pushed to after
+approval is rejected as `head_moved: …`, which returns the task to its
+worker and then to review.
+
+A ticket keeps its last verdict until the branch is enqueued again, possibly
+at the same head. `sync` therefore reads in this order:
 
 1. `orchestra status`: the task is `Enqueued` at head H;
 2. `orchestra effects`: no `enqueue` of the task is unsettled, so H has
@@ -147,7 +151,6 @@ branch is enqueued again. `sync` therefore reads in this order:
 3. `locktender status`: the ticket is about H, or about a later enqueue, in
    which case the engine drops a rejection naming H as stale.
 
-Limits: Locktender tests the branch tip, so a branch pushed to after
-approval lands with the extra commits. `status` lists the 30 most recently
+Limit: `status` lists the 30 most recently
 updated tickets, so a result can be missed if more than 30 newer ones arrive
 between two passes; `queue_silent` then opens a decision.

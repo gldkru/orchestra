@@ -101,7 +101,7 @@ fn tickets_reject_and_land_the_enqueued_head_exactly_once() {
     w.done("h1");
     w.settle();
     let calls = std::fs::read_to_string(w.path("calls")).unwrap();
-    assert!(calls.starts_with("enqueue --branch task/a --priority "), "{calls}");
+    assert!(calls.starts_with("enqueue --branch task/a --head h1 --priority "), "{calls}");
     assert!(calls.trim_end().ends_with("--config /etc/lock tender.toml --repo local/app"), "{calls}");
 
     w.ticket("queued", None);

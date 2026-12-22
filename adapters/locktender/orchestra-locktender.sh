@@ -40,11 +40,10 @@ orchestra() {
   on "${ORCHESTRA_SSH:-}" "${ORCHESTRA_BIN:-orchestra}" --config "${ORCHESTRA_CONFIG:?}" "$@"
 }
 
-# A ticket names a branch, not the head it was enqueued at, and keeps its last
-# verdict until the branch is enqueued again. The order of the three reads is
-# what binds a verdict to a head: the task is Enqueued at head H; then no
-# enqueue of it is unsettled, so H reached the queue; so the ticket read last
-# is about H or something newer. If newer, the engine drops H as stale.
+# A ticket keeps its last verdict until the branch is enqueued again, possibly
+# at the same head. The order of the three reads drops old verdicts: the task
+# is Enqueued at head H; then no enqueue of it is unsettled, so H reached the
+# queue; so the ticket read last is about H or something newer.
 sync() {
   local tasks unsettled tickets events
   tasks=$(orchestra --json status)
@@ -77,7 +76,7 @@ effect)
   field() { jq -r "$1" <<<"$effect"; }
   # stdout would be read as a handle.
   case "${ORCHESTRA_OP:?}" in
-  enqueue) locktender enqueue --branch "$(field .branch)" --priority "$(field .priority)" >&2 ;;
+  enqueue) locktender enqueue --branch "$(field .branch)" --head "$(field .head)" --priority "$(field .priority)" >&2 ;;
   dequeue) locktender dequeue --branch "$(field .branch)" >&2 ;;
   *) echo "unsupported op $ORCHESTRA_OP" >&2; exit 2 ;;
   esac
