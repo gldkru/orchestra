@@ -676,6 +676,32 @@ fn idle_session_exit_is_not_a_lost_attempt() {
     assert_eq!(h.phase("a"), Phase::InReview);
 }
 
+/// Only the polls of `run` see a loaded host recover: `run` must not return
+/// while work waits for that.
+#[test]
+fn work_held_back_by_a_loaded_host_is_not_at_rest() {
+    let mut h = H::new(config(1, 1, 1, &[Tier::M]));
+    let pressure = |h: &mut H, high| {
+        for pool in ["work", "review"] {
+            h.send(Event::Pressure { pool: pool.into(), high }).unwrap();
+        }
+    };
+    pressure(&mut h, true);
+    assert!(view::at_rest(&h.s), "nothing waits");
+    add(&mut h, vec![task("a", Tier::M)]).unwrap();
+    assert_eq!(h.phase("a"), Phase::Queued);
+    assert!(!view::at_rest(&h.s));
+
+    pressure(&mut h, false);
+    pressure(&mut h, true);
+    h.done("a", |_| {});
+    assert_eq!(h.phase("a"), Phase::ReviewQueued);
+    assert!(!view::at_rest(&h.s));
+
+    pressure(&mut h, false);
+    assert_eq!(h.phase("a"), Phase::InReview);
+}
+
 /// Without a merge queue `enqueue` is confirmed by the person who merges.
 #[test]
 fn a_merge_by_hand_counts_as_waiting_for_a_person() {

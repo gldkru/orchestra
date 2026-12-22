@@ -194,10 +194,14 @@ pub fn stats_text(v: &StatsView) -> String {
     out
 }
 
-/// No session works, nothing is in the merge queue, no cooldown runs out:
-/// with no effect under way either, nothing moves until someone calls.
+/// No session works, nothing is in the merge queue, no cooldown runs out and
+/// no work waits for a loaded host: with no effect under way either, nothing
+/// moves until someone calls. The polls of `run` are what sees the host
+/// recover, so `run` has to go on until then.
 pub fn at_rest(s: &State) -> bool {
-    s.cooldown.is_empty() && !s.sessions.values().any(Session::is_active) && s.in_phase(Phase::Enqueued).next().is_none()
+    let waits = |phase| s.in_phase(phase).next().is_some();
+    let pressed = !s.pressure.is_empty() && (waits(Phase::Queued) || waits(Phase::ReviewQueued));
+    s.cooldown.is_empty() && !pressed && !s.sessions.values().any(Session::is_active) && !waits(Phase::Enqueued)
 }
 
 /// One phrase naming who must act next. Every non-terminal task has one.

@@ -127,7 +127,8 @@ service. After a round with nothing to do it returns if
 - a decision or a manual effect is open that no `run` has reported (the
   newest reported ids are kept in `meta.told`), or
 - nothing can move alone: no active session, no effect under way, nothing in
-  the merge queue, no cooldown.
+  the merge queue, no cooldown, no work held back by `pressure` (only the
+  polls of `run` see the host recover).
 
 It prints each open item with the command that settles it. A decision that
 waits for a person does not end the next `run` again. A file lock beside the
